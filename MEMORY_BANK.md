@@ -564,6 +564,41 @@ Outside the engine folder (per user request):
     (`env LC_ALL=en_IN.utf8 dotnet run --project "samples/Sandbox"`) —
     movement, jump reachability, crate drag/fling, camera feel, F1, ESC.
 
+- 2026-12-06 (M4d3 smoke-run bug triage — #2 confirmed + fixed; #3/#4 need user repro):
+  - User hardware smoke run reported 4 bugs; A/D movement verified fine.
+  - **#2 (jump dropped right after landing) — root-caused, fixed, regression-tested.**
+    `SandboxScene.Update` called `Jump()` before `Move()`; `Jump` gates only on
+    `_grounded` from the *previous* `Move`, so a Space press on the frame after
+    landing read stale `IsGrounded=false` and was dropped. Headless repro: feet
+    0.11 m up falling at 6.6 m/s (lands during one step) — old ordering drops
+    the jump, Move-before-Jump fires it (vy ≈ +8). Fix: swapped the two calls in
+    `samples/Sandbox/Program.cs` (comment documents the contract). Regression
+    test: `Jump_on_the_frame_after_landing_only_works_when_Move_runs_first` in
+    `CharacterControllerTests.cs`. Known v1 limitation unchanged: no coyote
+    time / jump buffering, so a press *during* the airborne frame is still dropped.
+  - **#3/#4 investigation so far — no engine glitch reproduced headlessly.**
+    Scratch harness `tests/Physics2D.Tests/SmokeReproTests.cs` (UNCOMMITTED, 12
+    tests): drops onto crate rows (middle/seam/end/past-row), sandbox-faithful
+    3-2-1 pyramid drop, ~13 m fast fall, running drop while holding D, pure
+    dynamic box drop (no controller), player-on-crate against tall wall, player
+    pushing crate into wall — all pass; no fall-through, no teleport.
+    Step-pillar variant (crate against pillar x 44–46 top y=2, player on crate
+    feet 1.78, push right): behavior is CORRECT — `TryStepUp` lifts the player
+    onto the pillar (rise 0.22 < StepHeight 0.5; single ~0.94 m snap), player
+    walks across, falls off the right side, lands on the ground. Two false
+    alarms during triage: (1) test ground halfWidth 40 didn't cover x 43–46 so
+    the crate legitimately fell into the void; (2) initial assert wrongly
+    expected the player to be blocked by a 1 m pillar (it's step-up-able).
+  - Remaining suspects for #3/#4 (user created those setups by dragging crates
+    with MouseGrab): (a) `MouseGrab.TryGrab` accepts the PLAYER's own body
+    (filter is only `Type != Static && !IsSensor`) — clicking on/near the
+    player grabs and steers it (Gain 15, MaxSpeed 20; DeadZone 0.05 zeroes
+    velocity, which can freeze the player mid-air); (b) steering a crate into
+    the player/stack/pillar at up to 20 m/s. No headless MouseGrab repro
+    written yet — asked user for exact repro steps.
+  - Full suite after fixes: **428/428** (Physics2D 212 incl. 12 scratch +
+    Game2D 216). Sandbox builds clean with the ordering fix.
+
 ## Open follow-ups (post-v1)
 
 - Tiled .tmx import, gamepad input, audio, island sleeping, CCD, TGS-soft solver.

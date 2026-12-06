@@ -333,6 +333,50 @@ public class CharacterControllerTests
         Assert.Equal(velocityBefore, body.LinearVelocity.Y, 3);
     }
 
+    [Fact]
+    public void Jump_on_the_frame_after_landing_only_works_when_Move_runs_first()
+    {
+        // Regression for the M4d3 smoke bug: SandboxScene.Update used to call
+        // Jump before Move, so a Space press on the frame after landing read
+        // the previous frame's stale IsGrounded=false and was dropped.
+        // Jump reads IsGrounded, which is only refreshed by Move — scenes must
+        // therefore call Move before Jump. This test pins both orderings.
+        static (World world, CharacterController cc, Body body) MakeFallingPlayer()
+        {
+            var world = MakeWorld();
+            MakeGround(world);
+            var body = MakeCharacter(world, new Vec2(0, 1.01f)); // feet 0.11 up (halfHeight 0.9)
+            body.LinearVelocity = new Vec2(0, -6.6f); // lands during the next step
+            var cc = new CharacterController(world, body);
+            return (world, cc, body);
+        }
+
+        // Old (buggy) ordering: Jump BEFORE Move — landing-frame press dropped.
+        {
+            var (world, cc, body) = MakeFallingPlayer();
+            cc.Move(Vec2.Zero); // frame 1: airborne
+            world.Step(world.FixedTimeStep); // body lands during this step
+            Assert.False(cc.IsGrounded); // Move saw airborne on frame 1
+
+            cc.Jump(8f); // frame 2: press arrives; stale grounded=false
+            Assert.True(body.LinearVelocity.Y < 1f,
+                $"old ordering drops the jump, vy = {body.LinearVelocity.Y:F3}");
+        }
+
+        // New (fixed) ordering: Move BEFORE Jump — landing-frame press fires.
+        {
+            var (world, cc, body) = MakeFallingPlayer();
+            cc.Move(Vec2.Zero); // frame 1: airborne
+            world.Step(world.FixedTimeStep); // body lands during this step
+
+            cc.Move(Vec2.Zero); // frame 2: Move first → grounds the body
+            Assert.True(cc.IsGrounded);
+            cc.Jump(8f);
+            Assert.True(body.LinearVelocity.Y > 7f,
+                $"fixed ordering fires the jump, vy = {body.LinearVelocity.Y:F3}");
+        }
+    }
+
     // --- One-way platform interop ---
 
     [Fact]

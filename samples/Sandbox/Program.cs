@@ -100,8 +100,11 @@ file sealed class SandboxScene : Scene
         float moveX = 0f;
         if (input.IsHeld(GameKey.A)) moveX -= RunSpeed;
         if (input.IsHeld(GameKey.D)) moveX += RunSpeed;
-        if (input.WasPressed(GameKey.Space)) _player.Jump(JumpSpeed);
+        // Move BEFORE Jump: Move refreshes IsGrounded from the current step's
+        // contacts. Calling Jump first reads the previous frame's grounding,
+        // which drops a Space press on the frame right after landing.
         _player.Move(new Vec2(moveX, 0f));
+        if (input.WasPressed(GameKey.Space)) _player.Jump(JumpSpeed);
 
         // Mouse grab: press to grab the first grabbable body under the cursor,
         // release to let go (velocity preserved = fling). Steer once per fixed
