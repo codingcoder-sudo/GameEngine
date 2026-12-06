@@ -1,2 +1,2 @@
 # GameEngine
-A C# game library and game engine
+A 2D C# game library and game engine
