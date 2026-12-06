@@ -640,7 +640,57 @@ Outside the engine folder (per user request):
     trail: 212 (incl. 12 scratch) → +6 CCD = 218 → migration (−12 scratch,
     +11 integrated) = 217. Build clean (only the known ImageSharp
     Debug-license warnings).
-  - Next: M4e2 TGS-soft contacts (detailed design after M4e1 lands).
+  - Next: M4e2 design (written same day — see next entry).
+
+- 2026-12-06 (M4e2 DESIGN — TGS-soft contacts; full design in DESIGN.md,
+  awaiting user review; NO code yet):
+  - Replaced the M4e2 placeholder in DESIGN.md with the full design; the
+    "Risks" stack-jitter bullet now points at it.
+  - Anchor: solver2d `s2Solve_SoftStep` (canonical minimal TGS Soft Step —
+    loop/prepare/solve/warm-start all re-verified in full against source),
+    cross-checked vs Box2D v3. v3-only extras explicitly OUT of M4e2:
+    speculative contacts, separate post-loop restitution stage, relax pass,
+    joint softness. No hard-Baumgarte fallback path (rollback = git revert).
+  - Decisions (presented with the design, two flagged for user):
+    - Config: `ContactHertz = 30` (setter rejects ≤ 0), `ContactDampingRatio
+      = 10`, `SubStepCount = 4` replacing `VelocityIterations` (8; no external
+      refs — verified). Static pairs at 2× hertz; hertz clamp `0.125·inv_h`
+      (v3; default sits exactly at it at 60 Hz/4); `MaxCorrectionVelocity`
+      reused as the soft push cap (references cap tighter: s2 2, v3 3 m/s).
+    - Restitution (open point): FOLDED into the soft target — keep today's
+      `RestitutionTarget` sampled at narrowphase; target-met + Pn ≥ 0 clamp
+      prevent double-apply across substeps. v3-style armed stage = follow-up.
+    - Slop (open point): NO `LinearSlop` subtraction in the soft push (neither
+      reference does); resting penetration 0.01 → sub-mm spring deflection
+      (≈ 0.3 mm estimate). `LinearSlop` stays for joints. Pinned tolerances
+      mapped loose enough (WorldTests, 4× OneWayPlatformTests, CcdTests,
+      CharacterControllerTests wall); RED confirms, stale comments reworded.
+    - Joints: keep Baumgarte, solved EVERY substep via `PrepareBodies(dt)` with
+      FULL-step dt (total correction `Baumgarte·err` unchanged; per-substep
+      `inv_h` would overshoot ×N). `Joint.cs:57` doc comment updated.
+    - Per-point prepare bakes: fixed anchors rA0/rB0 (s2 "Fixed" variant —
+      velocity, mass terms, impulse application, warm start), `SeparationBase
+      K` with absolute drift-free `s` formula (verified s(0) = separation0),
+      coefficients `BiasRate/MassScale/ImpulseScale`, `NormalMass/TangentMass`.
+      `ContactPoint.Bias` removed; FeatureId impulse carry-over stays.
+    - Substep solve (our convention): `target = MassScale·min(BiasRate·pen,
+      MaxCorrectionVelocity) + RestitutionTarget`; `dnPn = NormalMass·(target
+      − vn) − ImpulseScale·Pn`; Pn clamped ≥ 0. Algebraically identical to s2
+      line 128 / v3 soft push. Warm start EVERY substep; decay cancels it at
+      the fixed point (steady-state `Pn = c·BiasRate·pen·NormalMass`).
+    - Gravity moves into the substep loop; CCD still once per step BEFORE
+      substeps on pre-gravity velocity (Δ ≤ g·dt ≈ 0.16 m/s vs 12 m/s
+      threshold; CcdTests gate; documented fallback: gravity once pre-sweep).
+    - Broadphase/narrowphase/sleeping/OneWayAllows unchanged (once per step);
+      AABB refresh consolidated to once per step; friction model unchanged,
+      solved per substep; no speculative branch, no relax pass.
+  - RED-first plan: new `SoftContactTests.cs` — (1) 10-box stack settle
+    metrics (pen ≤ 0.005, jitter ≤ 0.02 initial), (2) support-removal pop,
+    (3) restitution bounce apex ≈ e²·h, (4) sub-mm static rest (true RED vs
+    today's slop floor), (5) SubStepCount=1 stability, (6) hertz setter
+    validation. Full-suite 433 regression gate incl. joint tests.
+  - Next: user reviews design (restitution + slop choices flagged); after
+    approval implement TDD red-green, commit separately (do not push).
 
 ## Open follow-ups (post-v1)
 
