@@ -443,7 +443,7 @@ Outside the engine folder (per user request):
     tests: `img[x, y] = new Rgba32(r,g,b,a)` indexer + `SaveAsPng(stream)`.
   - M4c milestone (M4c1–M4c5) COMPLETE as of the user's smoke run.
 
-- 2026-12-06 (Git set up — local commit done; push pending user auth):
+- 2026-12-06 (Git set up and pushed to private repo — complete):
   - Repo: `git init -b main` at project root; **SHA-256 object format is
     required** — plain SHA-1 init fails fetch with "mismatched algorithms:
     client sha1; server sha256" (this GitHub repo uses sha256). Fixed via
@@ -456,15 +456,62 @@ Outside the engine folder (per user request):
     (user-created; root commit f80963c = 2-line README, authored via GitHub
     web with the noreply address). Local `main` tracks `origin/main`.
   - `.gitignore`: bin/, obj/, *.user, *.suo, .vs/, .idea/, *.swp, *.log,
-    TestResults/. Commit 721725c: 95 files, 11883 insertions (M1–M4c5,
-    327 tests); secret-scan clean; no build artifacts. MEMORY_BANK.md IS
-    committed (user chose private repo + commit everything).
-  - Repo was/possibly still **public** — user chose "make private"; that's
-    a GitHub settings action (web UI, or `gh repo edit --visibility private`
-    after auth). NO push credentials on this machine (gh not logged in, no
-    SSH keys) — user must run `gh auth login` (or provide PAT) before any
-    push; push only with explicit go-ahead.
+    TestResults/. Commit 323a00d (amended from 721725c pre-push): 95 files,
+    11883 insertions (M1–M4c5, 327 tests); secret-scan clean; no build
+    artifacts. MEMORY_BANK.md IS committed (user chose private repo +
+    commit everything).
+  - Repo made **PRIVATE** by user (verified via `gh repo view`). gh CLI
+    authenticated as codingcoder-sudo (HTTPS, `repo` scope token).
+  - Pushed 2026-12-06: `git push origin main` → f80963c..323a00d; local and
+    remote in sync. Future pushes: plain `git push` (tracking is set).
   - Locale gotcha reminder for GUI runs: `env LC_ALL=en_IN.utf8` (Fish).
+
+- 2026-12-06 (M4d1 DONE — input mapping + wiring, TDD red-green):
+  - **BUILD BLOCKER + FIX (important):** the repo is SHA-256 object format, and
+    the machine now resolves to **dotnet SDK 10.0.114** (8.0.133 also installed;
+    no global.json). SDK 10 **auto-imports SourceLink**, whose Git target
+    (LibGit2Sharp) cannot read the repo: `error: Unsupported repository
+    extension 'objectformat'` on every build/test. We don't embed Source Link
+    metadata, so the fix is a new repo-root **`Directory.Build.props`** setting
+    `<SuppressImplicitGitSourceLink>true</SuppressImplicitGitSourceLink>` (the
+    SDK's own documented suppression hook). No system/SDK/repo-format change;
+    builds are clean again. If a future SDK renames this hook, re-probe before
+    assuming.
+  - `src/Game2D/OpenTKInputMapper.cs` (pure, no window/GL): maps OpenTK
+    (GLFW) enums onto engine `GameKey`/`MouseButton`; null = no engine
+    equivalent. **Keys map by NAME** (`Enum.TryParse(key.ToString())`, guarded
+    `!= GameKey.None`) — shared names are 1:1; punctuation/numpad/Super/Menu/
+    lock/F13+ fall through to null. **Mouse buttons map by VALUE**, not name:
+    0→Left, 1→Right, 2→Middle, else null (Button4..8). See the enum trap below.
+  - `Game2DEngine`: new `Input` property (`InputState`, always available incl.
+    headless). `Tick` restructured so `Input.EndFrame()` runs **once at the end
+    of every frame even with no scene** (was an early `return` on null scene) —
+    after all owed fixed steps have read the edges. `Run()` wires window input
+    events (see API facts): KeyDown/KeyUp→SetKeyHeld, MouseDown/MouseUp→
+    SetMouseButtonDown, MouseMove→SetMousePosition (window px Y-down),
+    MouseWheel→AddWheelDelta; unmapped keys/buttons ignored; GLFW key-repeat is
+    absorbed by InputState's same-state no-op. **This wiring needs a live
+    window → verified in the M4d3 smoke run, not headless.**
+  - Tests: `OpenTKInputMapperTests` (67) + `EngineInputWiringTests` (3). Suite:
+    Physics2D 199 + Game2D **198** = **397/397**. Also fixed two analyzer
+    warnings surfaced under SDK 10's xUnit analyzers: xUnit2013 (Assert.Single
+    in EntityAndCullingTests) and xUnit1025 (duplicate InlineData — see trap).
+  - **OpenTK 4.9.4 input API facts (reflection-probed, no window created):**
+    all input events are `Action<T>` (NOT EventHandler). `KeyDown`/`KeyUp` →
+    `KeyboardKeyEventArgs` (`.Key` is `Keys`, has `.IsRepeat`); `MouseDown`/
+    `MouseUp` → `MouseButtonEventArgs` (`.Button`); `MouseMove` →
+    `MouseMoveEventArgs` (`.Position`, window px Y-down); `MouseWheel` →
+    `MouseWheelEventArgs` (`.OffsetY`). Enums `Keys`/`MouseButton` live in
+    `OpenTK.Windowing.GraphicsLibraryFramework`.
+  - **ENUM ALIAS TRAP (caused 6 red tests — the mapper keys off values):**
+    `MouseButton` declares `Left=0`/`Right=1`/`Middle=2` as ALIASES of
+    `Button1=0`/`Button2=1`/`Button3=2` (and `Button8=Last=7`). For an aliased
+    value `.ToString()` returns the FIRST-declared name (`Button1`, not `Left`),
+    so a name-based lookup silently fails → must switch on the GLFW value
+    contract. `Keys` has one alias too: `LastKey==Menu==348` (both → null,
+    harmless). xUnit1025 also fires on InlineData rows that are value-equal
+    even with distinct names (`Button8`+`Last`) — list only one.
+  - Next: M4d2 game-layer MouseGrab (velocity-steering drag, headless vs World).
 
 ## Open follow-ups (post-v1)
 

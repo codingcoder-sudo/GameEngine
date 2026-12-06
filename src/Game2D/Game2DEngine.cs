@@ -55,6 +55,13 @@ public sealed class Game2DEngine
     /// </summary>
     public GraphicsDevice? Graphics { get; private set; }
 
+    /// <summary>
+    /// Engine-owned input snapshot. Fed from window events during <see cref="Run"/>
+    /// (headless callers may drive it directly, e.g. in tests); edge-triggered
+    /// state is cleared at the end of every <see cref="Tick"/>.
+    /// </summary>
+    public InputState Input { get; } = new();
+
     private readonly Stack<Scene> _scenes = new();
     private GameWindow? _window;
 
@@ -113,16 +120,20 @@ public sealed class Game2DEngine
 
     /// <summary>
     /// Fixed-update phase: feed the raw frame delta (s) to <see cref="Time"/>
-    /// and run the top scene's update the owed number of times.
+    /// and run the top scene's update the owed number of times. Input edges
+    /// are cleared once at the end, after every fixed step has read them.
     /// </summary>
     public void Tick(float rawDelta)
     {
         Time.Update(rawDelta);
         var scene = CurrentScene;
-        if (scene is null) return;
+        if (scene is not null)
+        {
+            for (int i = 0; i < Time.StepsThisFrame; i++)
+                scene.Update(Time.FixedDeltaTime);
+        }
 
-        for (int i = 0; i < Time.StepsThisFrame; i++)
-            scene.Update(Time.FixedDeltaTime);
+        Input.EndFrame();
     }
 
     /// <summary>
@@ -201,6 +212,39 @@ public sealed class Game2DEngine
         window.Resize += args =>
         {
             Graphics?.SetViewport(args.Size.X, args.Size.Y);
+        };
+
+        // Input events (verified on OpenTK 4.9.4): all are Action<T> with
+        // KeyboardKeyEventArgs / MouseButtonEventArgs / MouseMoveEventArgs /
+        // MouseWheelEventArgs. Unmapped keys/buttons are ignored; GLFW key
+        // repeat re-reports held state, which InputState absorbs as a no-op.
+        window.KeyDown += args =>
+        {
+            if (OpenTKInputMapper.MapKey(args.Key) is { } key)
+                Input.SetKeyHeld(key, true);
+        };
+        window.KeyUp += args =>
+        {
+            if (OpenTKInputMapper.MapKey(args.Key) is { } key)
+                Input.SetKeyHeld(key, false);
+        };
+        window.MouseDown += args =>
+        {
+            if (OpenTKInputMapper.MapMouseButton(args.Button) is { } button)
+                Input.SetMouseButtonDown(button, true);
+        };
+        window.MouseUp += args =>
+        {
+            if (OpenTKInputMapper.MapMouseButton(args.Button) is { } button)
+                Input.SetMouseButtonDown(button, false);
+        };
+        window.MouseMove += args =>
+        {
+            Input.SetMousePosition(new Physics2D.Math.Vec2(args.Position.X, args.Position.Y));
+        };
+        window.MouseWheel += args =>
+        {
+            Input.AddWheelDelta(args.OffsetY);
         };
 
         window.UpdateFrame += args =>

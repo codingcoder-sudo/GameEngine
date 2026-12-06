@@ -1,0 +1,13 @@
+<Project>
+
+  <PropertyGroup>
+    <!--
+      .NET SDK 10+ auto-imports SourceLink; its Git target (LibGit2Sharp) cannot read
+      this repo's SHA-256 object format ("Unsupported repository extension 'objectformat'").
+      We don't embed Source Link metadata, so suppress the implicit import repo-locally.
+      Tracked in MEMORY_BANK.md (toolchain gotchas).
+    -->
+    <SuppressImplicitGitSourceLink>true</SuppressImplicitGitSourceLink>
+  </PropertyGroup>
+
+</Project>

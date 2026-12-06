@@ -109,7 +109,7 @@ public class EntityTests
         Assert.Equal(2, scene.Entities.Count);
 
         scene.RemoveEntity(a);
-        Assert.Equal(1, scene.Entities.Count);
+        Assert.Single(scene.Entities);
         Assert.DoesNotContain(a, scene.Entities);
         Assert.Null(a.Scene);
         Assert.Same(scene, b.Scene);
