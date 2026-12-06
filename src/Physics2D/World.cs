@@ -1,0 +1,921 @@
+using System;
+using System.Collections.Generic;
+using Physics2D.Broadphase;
+using Physics2D.Joints;
+using Physics2D.Math;
+using Physics2D.Shapes;
+
+namespace Physics2D;
+
+/// <summary>
+/// The physics simulation: owns bodies, runs the fixed-step pipeline
+/// (integrate velocities -&gt; broadphase -&gt; narrowphase -&gt; solve -&gt;
+/// integrate positions -&gt; sleeping) and caches contacts for warm starting.
+/// </summary>
+public class World
+{
+    // Solver tuning (Box2D-lite style). Shared with joints via internal access.
+    private const int VelocityIterations = 8;
+    internal const float BaumgarteFactor = 0.2f;
+    internal const float LinearSlop = 0.01f;
+    internal const float MaxCorrectionVelocity = 10f;
+    private const float RestitutionVelocityThreshold = 1f;
+
+    private readonly List<Body> _bodies = new();
+    private readonly List<Joint> _joints = new();
+    private readonly Dictionary<(int IdA, int IdB), Contact> _contacts = new();
+    private readonly Dictionary<(int IdA, int IdB), SensorOverlap> _sensorOverlaps = new();
+    private readonly SpatialHashBroadphase _broadphase = new();
+
+    // Body-id pairs currently connected by a joint (rebuilt each step):
+    // joined bodies never collide with each other.
+    private readonly HashSet<(int, int)> _jointedPairs = new();
+
+    /// <summary>
+    /// Raised once per step when a new overlap begins, for both solid contacts
+    /// and sensor fixtures. Bodies are reported in canonical id order.
+    /// Do not create or destroy bodies inside handlers; defer such changes.
+    /// </summary>
+    public event Action<ContactEventArgs>? ContactStarted;
+
+    /// <summary>
+    /// Raised once when an overlap ends: bodies separated, a body was destroyed
+    /// or disabled, or a fixture was removed.
+    /// </summary>
+    public event Action<ContactEventArgs>? ContactEnded;
+
+    /// <summary>World gravity (m/s^2). Positive Y is up by convention.</summary>
+    public Vec2 Gravity { get; set; } = new(0f, -9.81f);
+
+    /// <summary>Fixed simulation step (seconds).</summary>
+    public float FixedTimeStep { get; } = 1f / 60f;
+
+    /// <summary>Frame times longer than this are clamped (spiral-of-death guard).</summary>
+    public float MaxFrameTime { get; set; } = 0.25f;
+
+    /// <summary>Meters per pixel-scale unit, consumed by the rendering/game layers.</summary>
+    public float PixelsPerMeter { get; set; } = 32f;
+
+    public IReadOnlyList<Body> Bodies => _bodies;
+
+    /// <summary>All joints currently in the world.</summary>
+    public IReadOnlyList<Joint> Joints => _joints;
+
+    /// <summary>Total fixed steps executed since the world was created.</summary>
+    public long StepCount { get; private set; }
+
+    /// <summary>Leftover time (&lt; one fixed step) in the <see cref="Update"/> accumulator.</summary>
+    public float Accumulator { get; private set; }
+
+    /// <summary>
+    /// Toggles debug drawing: while true, every <see cref="Step"/> fills
+    /// <see cref="DebugDraw"/> with world-space primitives for the game layer
+    /// to render. The sink is cleared while this is off.
+    /// </summary>
+    public bool DebugDrawEnabled { get; set; }
+
+    /// <summary>Debug drawing sink, rebuilt at the end of each enabled step. Read after Step.</summary>
+    public DebugDrawData DebugDraw { get; } = new();
+
+    // --- Body management ---
+
+    public Body CreateBody(BodyType type)
+    {
+        var body = new Body(type);
+        _bodies.Add(body);
+        return body;
+    }
+
+    // --- Joint management ---
+
+    /// <summary>
+    /// Creates a joint from a definition. World-space anchors in the def are
+    /// converted to body-local offsets immediately, so the joint follows the
+    /// bodies. Both bodies must belong to this world and be different.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// The definition is null, both bodies are the same, or either body is
+    /// not in this world (including bodies that were destroyed).
+    /// </exception>
+    public Joint CreateJoint(JointDef def)
+    {
+        if (def is null) throw new InvalidOperationException("Joint definition is null.");
+        if (def.BodyA is null || def.BodyB is null)
+            throw new InvalidOperationException("Joint definition bodies are null.");
+        if (ReferenceEquals(def.BodyA, def.BodyB))
+            throw new InvalidOperationException("A joint cannot connect a body to itself.");
+        if (!_bodies.Contains(def.BodyA) || !_bodies.Contains(def.BodyB))
+            throw new InvalidOperationException("Joint bodies must belong to this world.");
+
+        var transformA = def.BodyA.GetTransform();
+        var transformB = def.BodyB.GetTransform();
+        Vec2 localAnchorA = transformA.ToLocal(def.AnchorA);
+        Vec2 localAnchorB = transformB.ToLocal(def.AnchorB);
+
+        Joint joint = def switch
+        {
+            DistanceJointDef d => new DistanceJoint(def.BodyA, def.BodyB, localAnchorA, localAnchorB, d.Length),
+            RevoluteJointDef d => new RevoluteJoint(def.BodyA, def.BodyB, localAnchorA, localAnchorB)
+            {
+                EnableMotor = d.EnableMotor,
+                MotorSpeed = d.MotorSpeed,
+                MaxMotorTorque = d.MaxMotorTorque,
+            },
+            PrismaticJointDef d => new PrismaticJoint(def.BodyA, def.BodyB, localAnchorA, localAnchorB, d.Axis)
+            {
+                EnableMotor = d.EnableMotor,
+                MotorSpeed = d.MotorSpeed,
+                MaxMotorForce = d.MaxMotorForce,
+            },
+            _ => throw new InvalidOperationException($"Unsupported joint definition type {def.GetType().Name}."),
+        };
+        joint.UserData = def.UserData;
+
+        _joints.Add(joint);
+
+        // A new joint can start moving bodies: wake any sleeping dynamics.
+        def.BodyA.WakeUp();
+        def.BodyB.WakeUp();
+
+        return joint;
+    }
+
+    /// <summary>Removes a joint from the world. The bodies are untouched.</summary>
+    public void DestroyJoint(Joint joint)
+    {
+        if (joint is null) return;
+        _joints.Remove(joint);
+    }
+
+    public void DestroyBody(Body body)
+    {
+        if (!_bodies.Remove(body)) return;
+
+        // Drop joints attached to this body; the partners are left free.
+        for (int i = _joints.Count - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(_joints[i].BodyA, body) || ReferenceEquals(_joints[i].BodyB, body))
+                _joints.RemoveAt(i);
+        }
+
+        // Notify listeners about overlaps involving this body before dropping them.
+        List<ContactEventArgs>? ended = null;
+        List<(int, int)>? stale = null;
+        foreach (var (key, contact) in _contacts)
+        {
+            if (key.IdA != body.Id && key.IdB != body.Id) continue;
+            (stale ??= new List<(int, int)>()).Add(key);
+            (ended ??= new List<ContactEventArgs>()).Add(BuildEventArgs(contact));
+        }
+        if (stale != null)
+        {
+            foreach (var key in stale) _contacts.Remove(key);
+        }
+
+        stale = null;
+        foreach (var (key, overlap) in _sensorOverlaps)
+        {
+            if (key.IdA != body.Id && key.IdB != body.Id) continue;
+            (stale ??= new List<(int, int)>()).Add(key);
+            (ended ??= new List<ContactEventArgs>()).Add(BuildSensorEventArgs(overlap));
+        }
+        if (stale != null)
+        {
+            foreach (var key in stale) _sensorOverlaps.Remove(key);
+        }
+
+        if (ended != null)
+        {
+            foreach (var args in ended) ContactEnded?.Invoke(args);
+        }
+    }
+
+    private static ContactEventArgs BuildSensorEventArgs(SensorOverlap overlap) =>
+        new(overlap.FixtureA, overlap.FixtureB, overlap.Point, overlap.Normal);
+
+    // --- Queries ---
+
+    /// <summary>
+    /// Casts a ray and returns the closest hit among enabled, non-sensor fixtures.
+    /// Sensor fixtures are skipped (they generate no collisions); use the
+    /// <paramref name="shouldHit"/> filter for custom selection.
+    /// </summary>
+    public bool Raycast(Vec2 origin, Vec2 direction, out RayHit hit, Func<Fixture, bool>? shouldHit = null)
+    {
+        hit = default;
+        if (direction.LengthSquared() <= 0f) return false;
+
+        bool found = false;
+        float bestFraction = float.MaxValue;
+
+        foreach (var body in _bodies)
+        {
+            if (!body.Enabled || body.Fixtures.Count == 0) continue;
+            if (!RayOverlapsAabb(origin, direction, body.WorldAabb)) continue;
+
+            foreach (var fixture in body.Fixtures)
+            {
+                if (fixture.IsSensor) continue;
+                if (shouldHit != null && !shouldHit(fixture)) continue;
+
+                if (fixture.Shape.RayCast(origin, direction, body.GetTransform(), out var fraction, out var normal) &&
+                    fraction < bestFraction)
+                {
+                    bestFraction = fraction;
+                    hit = new RayHit(fixture, origin + direction * fraction, normal, fraction);
+                    found = true;
+                }
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// Casts a ray and returns every hit sorted by distance along the ray,
+    /// limited to <paramref name="maxHits"/> results. Same filtering rules as
+    /// <see cref="Raycast"/>.
+    /// </summary>
+    public List<RayHit> RaycastAll(Vec2 origin, Vec2 direction, int maxHits = 4,
+        Func<Fixture, bool>? shouldHit = null)
+    {
+        var hits = new List<RayHit>(maxHits);
+        if (direction.LengthSquared() <= 0f) return hits;
+
+        foreach (var body in _bodies)
+        {
+            if (!body.Enabled || body.Fixtures.Count == 0) continue;
+            if (!RayOverlapsAabb(origin, direction, body.WorldAabb)) continue;
+
+            foreach (var fixture in body.Fixtures)
+            {
+                if (fixture.IsSensor) continue;
+                if (shouldHit != null && !shouldHit(fixture)) continue;
+
+                if (fixture.Shape.RayCast(origin, direction, body.GetTransform(), out var fraction, out var normal))
+                    hits.Add(new RayHit(fixture, origin + direction * fraction, normal, fraction));
+            }
+        }
+
+        hits.Sort((a, b) => a.Fraction.CompareTo(b.Fraction));
+        if (hits.Count > maxHits) hits.RemoveRange(maxHits, hits.Count - maxHits);
+        return hits;
+    }
+
+    /// <summary>
+    /// Returns every fixture whose bounding box overlaps <paramref name="area"/>.
+    /// The test is conservative (AABB-based): a fixture is reported when its
+    /// world AABB overlaps, which can happen for a rotated shape whose actual
+    /// geometry stays clear of the area. Use <see cref="QueryPoint"/> or a
+    /// raycast for exact answers.
+    /// Enabled fixtures are reported, sensors included (queries drive triggers
+    /// and pickups); disabled bodies are skipped. Results follow body order.
+    /// </summary>
+    public List<Fixture> QueryAabb(Aabb area, Func<Fixture, bool>? shouldHit = null)
+    {
+        var results = new List<Fixture>();
+
+        foreach (var body in _bodies)
+        {
+            if (!body.Enabled || body.Fixtures.Count == 0) continue;
+            if (!body.WorldAabb.Overlaps(area)) continue;
+
+            var transform = body.GetTransform();
+            foreach (var fixture in body.Fixtures)
+            {
+                if (shouldHit != null && !shouldHit(fixture)) continue;
+                if (fixture.Shape.ComputeAabb(transform).Overlaps(area))
+                    results.Add(fixture);
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Returns every enabled fixture whose shape contains <paramref name="point"/>
+    /// (boundary counts as inside). Sensors are included; disabled bodies are
+    /// skipped. Results follow body order.
+    /// </summary>
+    public List<Fixture> QueryPoint(Vec2 point, Func<Fixture, bool>? shouldHit = null)
+    {
+        var results = new List<Fixture>();
+
+        foreach (var body in _bodies)
+        {
+            if (!body.Enabled || body.Fixtures.Count == 0) continue;
+            if (!body.WorldAabb.Contains(point)) continue;
+
+            var local = body.GetTransform().ToLocal(point);
+            foreach (var fixture in body.Fixtures)
+            {
+                if (shouldHit != null && !shouldHit(fixture)) continue;
+                if (fixture.Shape.ContainsPoint(local))
+                    results.Add(fixture);
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Slab test: does the ray segment (origin to origin + direction) overlap the AABB?
+    /// Used as a cheap reject before per-fixture casts.
+    /// </summary>
+    private static bool RayOverlapsAabb(Vec2 origin, Vec2 direction, Aabb aabb)
+    {
+        for (int axis = 0; axis < 2; axis++)
+        {
+            float o = axis == 0 ? origin.X : origin.Y;
+            float d = axis == 0 ? direction.X : direction.Y;
+            float min = axis == 0 ? aabb.Min.X : aabb.Min.Y;
+            float max = axis == 0 ? aabb.Max.X : aabb.Max.Y;
+
+            if (MathF.Abs(d) < 1e-8f)
+            {
+                if (o < min || o > max) return false; // parallel and outside the slab
+            }
+            else
+            {
+                float t0 = (min - o) / d;
+                float t1 = (max - o) / d;
+                if (t0 > t1) (t0, t1) = (t1, t0);
+                if (t1 < 0f || t0 > 1f) return false; // slab interval misses segment [0, 1]
+            }
+        }
+        return true;
+    }
+
+    // --- Stepping ---
+
+    /// <summary>
+    /// Advance the simulation by <paramref name="elapsed"/> seconds of real
+    /// time, running as many fixed <see cref="FixedTimeStep"/> steps as fit.
+    /// </summary>
+    public void Update(float elapsed)
+    {
+        if (elapsed <= 0f) return;
+        if (elapsed > MaxFrameTime) elapsed = MaxFrameTime;
+
+        Accumulator += elapsed;
+        while (Accumulator >= FixedTimeStep)
+        {
+            Step(FixedTimeStep);
+            Accumulator -= FixedTimeStep;
+        }
+    }
+
+    /// <summary>Run exactly one fixed step. Prefer <see cref="Update"/> from a game loop.</summary>
+    public void Step(float dt)
+    {
+        foreach (var body in _bodies) body.CapturePreviousTransform();
+
+        IntegrateVelocities(dt);
+
+        _broadphase.Build(_bodies);
+        UpdateContacts(dt);
+        SolveConstraints(dt);
+        IntegratePositions(dt);
+        UpdateSleeping(dt);
+
+        foreach (var body in _bodies) body.ClearForces();
+
+        if (DebugDrawEnabled) PopulateDebugDraw();
+        else DebugDraw.Clear();
+
+        StepCount++;
+    }
+
+    // --- Step pipeline ---
+
+    private void IntegrateVelocities(float dt)
+    {
+        foreach (var body in _bodies)
+        {
+            if (body.Type != BodyType.Dynamic || !body.Enabled || body.IsSleeping) continue;
+
+            Vec2 acceleration = Gravity * body.GravityScale + body.Force * body.InvMass;
+            body.LinearVelocity += acceleration * dt;
+            body.AngularVelocity += body.Torque * body.InvInertia * dt;
+
+            // Implicit damping: stable for any dt.
+            if (body.LinearDamping > 0f)
+                body.LinearVelocity *= 1f / (1f + dt * body.LinearDamping);
+            if (body.AngularDamping > 0f)
+                body.AngularVelocity *= 1f / (1f + dt * body.AngularDamping);
+        }
+    }
+
+    private bool ShouldPairCollide(Body a, Body b)
+    {
+        if (!a.Enabled || !b.Enabled) return false;
+        if (a.Type != BodyType.Dynamic && b.Type != BodyType.Dynamic) return false;
+
+        // Bodies connected by a joint never collide with each other.
+        int idA = a.Id < b.Id ? a.Id : b.Id;
+        int idB = a.Id < b.Id ? b.Id : a.Id;
+        if (_jointedPairs.Contains((idA, idB))) return false;
+
+        // An awake dynamic/kinematic body touching a sleeping body wakes it.
+        if (a.IsSleeping && !b.IsSleeping && b.Type != BodyType.Static) a.WakeUp();
+        if (b.IsSleeping && !a.IsSleeping && a.Type != BodyType.Static) b.WakeUp();
+
+        // Only solve pairs with at least one active body (awake dynamic or
+        // kinematic). A sleeping body resting on static geometry must not
+        // receive solver impulses.
+        return IsActive(a) || IsActive(b);
+    }
+
+    private static bool IsActive(Body body) =>
+        body.Type == BodyType.Dynamic ? !body.IsSleeping : body.Type == BodyType.Kinematic;
+
+    /// <summary>
+    /// One-way platform rule with hysteresis. A fresh pair is accepted only if
+    /// the mover's bottom was at or above the fixture's top surface at the end
+    /// of the previous step (reconstructed from velocity, since
+    /// PreviousPosition still equals Position at this point in the step). An
+    /// established contact is kept unconditionally: the solver's Baumgarte
+    /// separation velocity after a catch would otherwise read as "rising" and
+    /// drop the contact, letting the body sink back through the platform.
+    /// </summary>
+    private static bool OneWayAllows(
+        Fixture oneWayFixture, Body platformBody, Body otherBody, float dt, bool hadContact)
+    {
+        if (hadContact) return true;
+
+        float relativeVy = otherBody.LinearVelocity.Y - platformBody.LinearVelocity.Y;
+        float surfaceTop = oneWayFixture.Shape.ComputeAabb(platformBody.GetTransform()).Max.Y;
+
+        // Approximate the mover's bottom at the end of the previous step:
+        // current bottom minus one step of travel. The solver's post-gravity
+        // velocity overshoots the last step's travel by ~g*dt^2, well within
+        // LinearSlop.
+        float previousBottom = otherBody.WorldAabb.Min.Y - relativeVy * dt;
+        return previousBottom >= surfaceTop - LinearSlop;
+    }
+
+    private void UpdateContacts(float dt)
+    {
+        var newContacts = new Dictionary<(int, int), Contact>(_contacts.Count);
+        var newSensorOverlaps = new Dictionary<(int, int), SensorOverlap>();
+
+        // Rebuild the jointed-pair set: joined bodies skip collision entirely.
+        _jointedPairs.Clear();
+        foreach (var joint in _joints)
+        {
+            int idA = joint.BodyA.Id, idB = joint.BodyB.Id;
+            _jointedPairs.Add(idA < idB ? (idA, idB) : (idB, idA));
+        }
+
+        foreach (var (rawA, rawB) in _broadphase.Pairs)
+        {
+            if (!ShouldPairCollide(rawA, rawB))
+            {
+                // Inactive pair (e.g. a sleeping body resting on static
+                // geometry): keep the cached contact so warm-start state
+                // survives and no spurious ContactEnded fires. Pairs whose
+                // bodies were destroyed/disabled simply stop being enumerated.
+                Body carryA = rawA, carryB = rawB;
+                if (carryA.Id > carryB.Id) (carryA, carryB) = (carryB, carryA);
+                if (carryA.Enabled && carryB.Enabled)
+                {
+                    if (_contacts.TryGetValue((carryA.Id, carryB.Id), out var carried))
+                    {
+                        carried.Solve = false;
+                        newContacts[(carryA.Id, carryB.Id)] = carried;
+                    }
+                    if (_sensorOverlaps.TryGetValue((carryA.Id, carryB.Id), out var carriedSensor))
+                        newSensorOverlaps[(carryA.Id, carryB.Id)] = carriedSensor;
+                }
+                continue;
+            }
+
+            // Canonical order: BodyA.Id < BodyB.Id (stable cache keys).
+            Body bodyA = rawA, bodyB = rawB;
+            if (bodyA.Id > bodyB.Id) (bodyA, bodyB) = (bodyB, bodyA);
+
+            // One-way hysteresis: a contact established on a previous step
+            // keeps the pair eligible (see OneWayAllows).
+            bool hadOneWayContact = _contacts.ContainsKey((bodyA.Id, bodyB.Id));
+
+            foreach (var fixtureA in bodyA.Fixtures)
+            {
+                foreach (var fixtureB in bodyB.Fixtures)
+                {
+                    if (!fixtureA.ShouldCollide(fixtureB)) continue;
+
+                    // One-way platforms only block bodies falling onto them from
+                    // above. Gate here (before sensors/contacts) so events and
+                    // warm-start state follow the same rule; when the gate flips
+                    // off mid-flight the cached contact simply disappears and
+                    // ContactEnded fires on the next diff.
+                    if (fixtureA.IsOneWay && !OneWayAllows(fixtureA, bodyA, bodyB, dt, hadOneWayContact)) continue;
+                    if (fixtureB.IsOneWay && !OneWayAllows(fixtureB, bodyB, bodyA, dt, hadOneWayContact)) continue;
+
+                    // Sensor fixtures generate overlap events but no contacts:
+                    // they are tracked separately and never reach the solver.
+                    if (fixtureA.IsSensor || fixtureB.IsSensor)
+                    {
+                        if (Collision.Collide(fixtureA, bodyA, fixtureB, bodyB, out var sensorManifold) &&
+                            sensorManifold.PointCount > 0)
+                        {
+                            newSensorOverlaps[(bodyA.Id, bodyB.Id)] = new SensorOverlap
+                            {
+                                FixtureA = fixtureA,
+                                FixtureB = fixtureB,
+                                Point = sensorManifold.Point0,
+                                Normal = sensorManifold.Normal,
+                            };
+                        }
+                        continue;
+                    }
+
+                    if (!Collision.Collide(fixtureA, bodyA, fixtureB, bodyB, out var manifold) ||
+                        manifold.PointCount == 0)
+                        continue;
+
+                    var key = (bodyA.Id, bodyB.Id);
+                    if (!_contacts.TryGetValue(key, out var contact))
+                    {
+                        contact = new Contact
+                        {
+                            BodyA = bodyA,
+                            BodyB = bodyB,
+                            FixtureA = fixtureA,
+                            FixtureB = fixtureB,
+                            Friction = MathF.Sqrt(fixtureA.Friction * fixtureB.Friction),
+                            Restitution = MathF.Max(fixtureA.Restitution, fixtureB.Restitution),
+                        };
+                    }
+                    else
+                    {
+                        // Same body pair, possibly different fixtures (compound bodies):
+                        // keep the first fixture pair but refresh materials.
+                        contact.FixtureA = fixtureA;
+                        contact.FixtureB = fixtureB;
+                        contact.Friction = MathF.Sqrt(fixtureA.Friction * fixtureB.Friction);
+                        contact.Restitution = MathF.Max(fixtureA.Restitution, fixtureB.Restitution);
+                    }
+
+                    contact.Solve = true;
+
+                    contact.Normal = manifold.Normal;
+                    RefreshContactPoints(contact, manifold);
+                    newContacts[key] = contact;
+                }
+            }
+        }
+
+        // Diff against the previous step to derive begin/end events, then swap
+        // in the new caches. Events fire after the swap so handlers see a
+        // consistent world state.
+        List<ContactEventArgs>? started = null;
+        List<ContactEventArgs>? ended = null;
+
+        foreach (var (key, contact) in _contacts)
+        {
+            if (newContacts.ContainsKey(key)) continue;
+            (ended ??= new List<ContactEventArgs>()).Add(BuildEventArgs(contact));
+        }
+        foreach (var (key, overlap) in _sensorOverlaps)
+        {
+            if (newSensorOverlaps.ContainsKey(key)) continue;
+            (ended ??= new List<ContactEventArgs>()).Add(BuildSensorEventArgs(overlap));
+        }
+        foreach (var (key, contact) in newContacts)
+        {
+            if (_contacts.ContainsKey(key)) continue;
+            (started ??= new List<ContactEventArgs>()).Add(BuildEventArgs(contact));
+        }
+        foreach (var (key, overlap) in newSensorOverlaps)
+        {
+            if (_sensorOverlaps.ContainsKey(key)) continue;
+            (started ??= new List<ContactEventArgs>()).Add(BuildSensorEventArgs(overlap));
+        }
+
+        _contacts.Clear();
+        foreach (var kvp in newContacts) _contacts[kvp.Key] = kvp.Value;
+
+        _sensorOverlaps.Clear();
+        foreach (var kvp in newSensorOverlaps) _sensorOverlaps[kvp.Key] = kvp.Value;
+
+        if (started != null)
+        {
+            foreach (var args in started) ContactStarted?.Invoke(args);
+        }
+        if (ended != null)
+        {
+            foreach (var args in ended) ContactEnded?.Invoke(args);
+        }
+    }
+
+    private static ContactEventArgs BuildEventArgs(Contact contact)
+    {
+        var transformA = contact.BodyA.GetTransform();
+        Vec2 point = contact.PointCount > 0
+            ? transformA.ToWorld(contact.Points[0].LocalAnchorA)
+            : contact.BodyA.Position;
+        return new ContactEventArgs(contact.FixtureA, contact.FixtureB, point, contact.Normal);
+    }
+
+    private static void RefreshContactPoints(Contact contact, in Manifold manifold)
+    {
+        var transformA = contact.BodyA.GetTransform();
+        var transformB = contact.BodyB.GetTransform();
+
+        int oldCount = contact.PointCount;
+        contact.PointCount = manifold.PointCount;
+
+        for (int i = 0; i < manifold.PointCount; i++)
+        {
+            (Vec2 point, float penetration, uint featureId) = i == 0
+                ? (manifold.Point0, manifold.Penetration0, manifold.FeatureId0)
+                : (manifold.Point1, manifold.Penetration1, manifold.FeatureId1);
+
+            var cached = new ContactPoint
+            {
+                LocalAnchorA = transformA.ToLocal(point),
+                LocalAnchorB = transformB.ToLocal(point),
+                FeatureId = featureId,
+                Penetration = penetration,
+            };
+
+            // Warm starting: carry accumulated impulses over for matching feature ids.
+            for (int j = 0; j < oldCount; j++)
+            {
+                if (contact.Points[j].FeatureId == featureId)
+                {
+                    cached.NormalImpulse = contact.Points[j].NormalImpulse;
+                    cached.TangentImpulse = contact.Points[j].TangentImpulse;
+                    break;
+                }
+            }
+
+            contact.Points[i] = cached;
+        }
+    }
+
+    /// <summary>
+    /// Solves contacts and joints in one sequential-impulse pass: per-step
+    /// targets and warm starts first, then all constraints are iterated
+    /// together so contacts and joints converge against each other.
+    /// </summary>
+    private void SolveConstraints(float dt)
+    {
+        float invDt = dt > 0f ? 1f / dt : 0f;
+
+        // Contact per-step targets + warm start.
+        foreach (var contact in _contacts.Values)
+        {
+            if (!contact.Solve) continue; // inactive pair: retained, not solved
+
+            var transformA = contact.BodyA.GetTransform();
+            var transformB = contact.BodyB.GetTransform();
+            Vec2 normal = contact.Normal;
+            Vec2 tangent = new(normal.Y, -normal.X);
+
+            for (int i = 0; i < contact.PointCount; i++)
+            {
+                var point = contact.Points[i];
+                Vec2 rA = transformA.ToWorld(point.LocalAnchorA) - contact.BodyA.Position;
+                Vec2 rB = transformB.ToWorld(point.LocalAnchorB) - contact.BodyB.Position;
+
+                // Restitution target from the pre-solve approach velocity.
+                Vec2 vRel = PointVelocity(contact.BodyB, rB) - PointVelocity(contact.BodyA, rA);
+                float vn = Vec2.Dot(vRel, normal);
+                point.RestitutionTarget =
+                    vn < -RestitutionVelocityThreshold ? -contact.Restitution * vn : 0f;
+
+                // Baumgarte position correction (clamped).
+                point.Bias = MathF.Min(
+                    BaumgarteFactor * invDt * MathF.Max(point.Penetration - LinearSlop, 0f),
+                    MaxCorrectionVelocity);
+
+                // Warm start: re-apply last step's accumulated impulses.
+                Vec2 warmImpulse = normal * point.NormalImpulse + tangent * point.TangentImpulse;
+                ApplyImpulse(contact.BodyA, -warmImpulse, rA);
+                ApplyImpulse(contact.BodyB, warmImpulse, rB);
+
+                contact.Points[i] = point;
+            }
+        }
+
+        // Joint per-step targets + warm start. Joints between two inactive
+        // bodies (e.g. two sleeping dynamics) are skipped; a sleeping body
+        // whose partner is active is woken so the joint can act on it.
+        // Exception: a motor-on joint wakes its dynamic bodies, so enabling
+        // a motor at runtime is never a no-op against a sleeping body.
+        foreach (var joint in _joints)
+        {
+            if (!IsActive(joint.BodyA) && !IsActive(joint.BodyB))
+            {
+                if (!joint.MotorEnabled) continue;
+                if (joint.BodyA.Type == BodyType.Dynamic) joint.BodyA.WakeUp();
+                if (joint.BodyB.Type == BodyType.Dynamic) joint.BodyB.WakeUp();
+            }
+            WakeJointPartner(joint);
+            joint.PrepareBodies(dt);
+        }
+
+        // Sequential impulse iterations.
+        for (int iteration = 0; iteration < VelocityIterations; iteration++)
+        {
+            foreach (var contact in _contacts.Values)
+            {
+                if (!contact.Solve) continue;
+
+                var transformA = contact.BodyA.GetTransform();
+                var transformB = contact.BodyB.GetTransform();
+                Vec2 normal = contact.Normal;
+                Vec2 tangent = new(normal.Y, -normal.X);
+
+                for (int i = 0; i < contact.PointCount; i++)
+                {
+                    var point = contact.Points[i];
+                    Vec2 rA = transformA.ToWorld(point.LocalAnchorA) - contact.BodyA.Position;
+                    Vec2 rB = transformB.ToWorld(point.LocalAnchorB) - contact.BodyB.Position;
+
+                    // --- Normal constraint ---
+                    Vec2 vRel = PointVelocity(contact.BodyB, rB) - PointVelocity(contact.BodyA, rA);
+                    float vn = Vec2.Dot(vRel, normal);
+                    float target = point.RestitutionTarget + point.Bias;
+
+                    float crossAN = Vec2.Cross(rA, normal);
+                    float crossBN = Vec2.Cross(rB, normal);
+                    float kNormal = contact.BodyA.InvMass + contact.BodyB.InvMass
+                        + contact.BodyA.InvInertia * crossAN * crossAN
+                        + contact.BodyB.InvInertia * crossBN * crossBN;
+
+                    float dnPn = 0f;
+                    if (kNormal > 0f)
+                    {
+                        dnPn = (target - vn) / kNormal;
+                        float newPn = MathF.Max(point.NormalImpulse + dnPn, 0f);
+                        dnPn = newPn - point.NormalImpulse;
+                        point.NormalImpulse = newPn;
+
+                        Vec2 impulse = normal * dnPn;
+                        ApplyImpulse(contact.BodyA, -impulse, rA);
+                        ApplyImpulse(contact.BodyB, impulse, rB);
+                    }
+
+                    // --- Friction constraint (Coulomb, clamped by normal impulse) ---
+                    vRel = PointVelocity(contact.BodyB, rB) - PointVelocity(contact.BodyA, rA);
+                    float vt = Vec2.Dot(vRel, tangent);
+
+                    float crossAT = Vec2.Cross(rA, tangent);
+                    float crossBT = Vec2.Cross(rB, tangent);
+                    float kTangent = contact.BodyA.InvMass + contact.BodyB.InvMass
+                        + contact.BodyA.InvInertia * crossAT * crossAT
+                        + contact.BodyB.InvInertia * crossBT * crossBT;
+
+                    if (kTangent > 0f)
+                    {
+                        float dnPt = -vt / kTangent;
+                        float maxPt = contact.Friction * point.NormalImpulse;
+                        float newPt = System.Math.Clamp(point.TangentImpulse + dnPt, -maxPt, maxPt);
+                        dnPt = newPt - point.TangentImpulse;
+                        point.TangentImpulse = newPt;
+
+                        Vec2 impulse = tangent * dnPt;
+                        ApplyImpulse(contact.BodyA, -impulse, rA);
+                        ApplyImpulse(contact.BodyB, impulse, rB);
+                    }
+
+                    contact.Points[i] = point;
+                }
+            }
+
+            foreach (var joint in _joints)
+            {
+                if (!IsActive(joint.BodyA) && !IsActive(joint.BodyB)) continue;
+                joint.SolveVelocityConstraints();
+            }
+        }
+    }
+
+    private void IntegratePositions(float dt)
+    {
+        foreach (var body in _bodies)
+        {
+            if (body.Type == BodyType.Static || !body.Enabled || body.IsSleeping) continue;
+
+            body.Position += body.LinearVelocity * dt;
+            body.Angle += body.AngularVelocity * dt;
+            body.RefreshWorldAabb();
+        }
+    }
+
+    private void UpdateSleeping(float dt)
+    {
+        foreach (var body in _bodies)
+        {
+            if (body.Type != BodyType.Dynamic || !body.Enabled || body.IsSleeping) continue;
+
+            bool slow =
+                body.LinearVelocity.LengthSquared() < body.SleepLinearTolerance * body.SleepLinearTolerance &&
+                body.AngularVelocity * body.AngularVelocity < body.SleepAngularTolerance * body.SleepAngularTolerance;
+
+            if (slow)
+            {
+                body.SleepTimer += dt;
+                if (body.SleepTimer >= body.TimeToSleep) body.Sleep();
+            }
+            else
+            {
+                body.SleepTimer = 0f;
+            }
+        }
+    }
+
+    // --- Helpers ---
+
+    /// <summary>Velocity of the point at offset <c>r</c> from a body's center.</summary>
+    internal static Vec2 PointVelocity(Body body, Vec2 r) =>
+        body.LinearVelocity + body.AngularVelocity * new Vec2(-r.Y, r.X);
+
+    /// <summary>Applies a linear impulse at offset <c>r</c> from a body's center.</summary>
+    internal static void ApplyImpulse(Body body, Vec2 impulse, Vec2 r)
+    {
+        body.LinearVelocity += impulse * body.InvMass;
+        body.AngularVelocity += body.InvInertia * Vec2.Cross(r, impulse);
+    }
+
+    /// <summary>
+    /// Wakes a sleeping dynamic body when its joint partner is active (an
+    /// awake dynamic or a kinematic body), mirroring the contact wake rule.
+    /// Static partners never wake anyone.
+    /// </summary>
+    private static void WakeJointPartner(Joint joint)
+    {
+        Body a = joint.BodyA;
+        Body b = joint.BodyB;
+        if (a.Type == BodyType.Dynamic && a.IsSleeping && IsActive(b)) a.WakeUp();
+        if (b.Type == BodyType.Dynamic && b.IsSleeping && IsActive(a)) b.WakeUp();
+    }
+
+    // --- Debug drawing ---
+
+    private const float DebugCrossHalfLength = 0.1f;
+    private const float DebugContactSegmentLength = 0.2f;
+
+    /// <summary>
+    /// Rebuilds <see cref="DebugDraw"/> from the current world state: fixture
+    /// outlines (sensors included), origin crosses for dynamic/kinematic
+    /// bodies, contact-normal segments for solved contacts, and lines between
+    /// joint anchors.
+    /// </summary>
+    private void PopulateDebugDraw()
+    {
+        var debug = DebugDraw;
+        debug.Clear();
+
+        foreach (var body in _bodies)
+        {
+            if (!body.Enabled || body.Fixtures.Count == 0) continue;
+            var transform = body.GetTransform();
+
+            foreach (var fixture in body.Fixtures)
+            {
+                switch (fixture.Shape)
+                {
+                    case PolygonShape polygon:
+                    {
+                        var vertices = new Vec2[polygon.Vertices.Count];
+                        for (int i = 0; i < polygon.Vertices.Count; i++)
+                            vertices[i] = transform.ToWorld(polygon.Vertices[i]);
+                        debug.Polygons.Add(new DebugPolygon(vertices));
+                        break;
+                    }
+                    case CircleShape circle:
+                        debug.Circles.Add(new DebugCircle(transform.Position, circle.Radius));
+                        break;
+                }
+            }
+
+            if (body.Type != BodyType.Static)
+            {
+                Vec2 p = body.Position;
+                debug.Transforms.Add(new DebugLine(
+                    p + new Vec2(DebugCrossHalfLength, 0f), p - new Vec2(DebugCrossHalfLength, 0f)));
+                debug.Transforms.Add(new DebugLine(
+                    p + new Vec2(0f, DebugCrossHalfLength), p - new Vec2(0f, DebugCrossHalfLength)));
+            }
+        }
+
+        foreach (var contact in _contacts.Values)
+        {
+            if (!contact.Solve || contact.PointCount == 0) continue;
+            var transformA = contact.BodyA.GetTransform();
+            for (int i = 0; i < contact.PointCount; i++)
+            {
+                Vec2 point = transformA.ToWorld(contact.Points[i].LocalAnchorA);
+                debug.Contacts.Add(new DebugLine(
+                    point, point + contact.Normal * DebugContactSegmentLength));
+            }
+        }
+
+        foreach (var joint in _joints)
+            debug.Joints.Add(new DebugLine(joint.GetWorldAnchorA(), joint.GetWorldAnchorB()));
+    }
+}

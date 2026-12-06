@@ -1,0 +1,14 @@
+# Build output
+bin/
+obj/
+
+# User-specific / IDE
+*.user
+*.suo
+.vs/
+.idea/
+*.swp
+
+# Logs / transient
+*.log
+TestResults/

@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/Sandbox/Sandbox.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Game2D/Game2D.csproj" />
+    <Project Path="src/Physics2D/Physics2D.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Game2D.Tests/Game2D.Tests.csproj" />
+    <Project Path="tests/Physics2D.Tests/Physics2D.Tests.csproj" />
+  </Folder>
+</Solution>
