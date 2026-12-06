@@ -54,8 +54,17 @@ public static class Collision
     public static bool Collide(Fixture a, Body bodyA, Fixture b, Body bodyB, out Manifold manifold)
     {
         manifold = default;
-        var ta = bodyA.GetTransform();
-        var tb = bodyB.GetTransform();
+        return Collide(a, bodyA.GetTransform(), b, bodyB.GetTransform(), out manifold);
+    }
+
+    /// <summary>
+    /// Collision test between two fixtures at explicit transforms. Used by the
+    /// CCD sweep to evaluate hypothetical poses without mutating body state;
+    /// semantics are identical to the <see cref="Body"/>-based overload.
+    /// </summary>
+    public static bool Collide(Fixture a, Transform ta, Fixture b, Transform tb, out Manifold manifold)
+    {
+        manifold = default;
 
         if (a.Shape is CircleShape ca && b.Shape is CircleShape cb)
             return CollideCircles(ca, ta, cb, tb, out manifold);

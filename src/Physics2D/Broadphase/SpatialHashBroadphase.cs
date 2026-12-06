@@ -90,5 +90,44 @@ internal sealed class SpatialHashBroadphase
         }
     }
 
+    /// <summary>
+    /// Appends every body whose current AABB shares a cell with <paramref name="area"/>
+    /// to <paramref name="results"/> (deduplicated, order unspecified). Any body
+    /// whose AABB overlaps <paramref name="area"/> is guaranteed to be reported:
+    /// the cell containing an overlap point is scanned and the body is inserted
+    /// into all cells its AABB covers. Used by the CCD sweep, where the area is
+    /// the union of a body's start and end poses. Returns false when the area
+    /// covers more than <see cref="MaxQueryCells"/> cells (pathological sweep);
+    /// callers then fall back to no candidates.
+    /// </summary>
+    public bool QueryAabb(Aabb area, List<Body> results)
+    {
+        int x0 = (int)MathF.Floor(area.Min.X / _cellSize);
+        int x1 = (int)MathF.Floor(area.Max.X / _cellSize);
+        int y0 = (int)MathF.Floor(area.Min.Y / _cellSize);
+        int y1 = (int)MathF.Floor(area.Max.Y / _cellSize);
+
+        long cells = (long)(x1 - x0 + 1) * (y1 - y0 + 1);
+        if (cells > MaxQueryCells) return false;
+
+        _querySeen.Clear();
+        for (int x = x0; x <= x1; x++)
+        {
+            for (int y = y0; y <= y1; y++)
+            {
+                if (!_cells.TryGetValue(CellKey(x, y), out var list)) continue;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (_querySeen.Add(list[i]))
+                        results.Add(_bodies[list[i]]);
+                }
+            }
+        }
+        return true;
+    }
+
+    private readonly HashSet<int> _querySeen = new();
+    private const int MaxQueryCells = 4096;
+
     private static long CellKey(int x, int y) => ((long)x << 32) ^ (uint)y;
 }

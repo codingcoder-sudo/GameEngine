@@ -12,7 +12,7 @@ namespace Physics2D;
 /// (integrate velocities -&gt; broadphase -&gt; narrowphase -&gt; solve -&gt;
 /// integrate positions -&gt; sleeping) and caches contacts for warm starting.
 /// </summary>
-public class World
+public partial class World
 {
     // Solver tuning (Box2D-lite style). Shared with joints via internal access.
     private const int VelocityIterations = 8;
@@ -52,6 +52,22 @@ public class World
 
     /// <summary>Frame times longer than this are clamped (spiral-of-death guard).</summary>
     public float MaxFrameTime { get; set; } = 0.25f;
+
+    /// <summary>
+    /// Enables the continuous collision detection (CCD) sweep: dynamic bodies
+    /// moving at least <see cref="CcdMinSweepDistance"/> meters per step are
+    /// swept along their path and rolled back to their first-touching pose,
+    /// preventing tunneling through thin geometry. See DESIGN.md "M4e1".
+    /// </summary>
+    public bool CcdEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Per-step displacement (meters) at which a dynamic body becomes a CCD
+    /// sweep candidate (≈ 12 m/s at the default 60 Hz step). A global
+    /// threshold: false positives only cost one cheap sweep. Values ≤ 0 sweep
+    /// every moving body; disable entirely with <see cref="CcdEnabled"/>.
+    /// </summary>
+    public float CcdMinSweepDistance { get; set; } = 0.2f;
 
     /// <summary>Meters per pixel-scale unit, consumed by the rendering/game layers.</summary>
     public float PixelsPerMeter { get; set; } = 32f;
@@ -371,8 +387,17 @@ public class World
         foreach (var body in _bodies) body.CapturePreviousTransform();
 
         IntegrateVelocities(dt);
+        RebuildJointedPairs();
 
         _broadphase.Build(_bodies);
+
+        // CCD sweep (M4e1): roll fast bodies back to their first-touching pose.
+        // The broadphase is rebuilt only when a clamp happened: a fast body's
+        // pre-move AABB may not overlap its target's, so the first Build never
+        // proposed the pair — after clamping, the rebuild makes the touch real.
+        if (CcdEnabled && SweepFastBodies(dt))
+            _broadphase.Build(_bodies);
+
         UpdateContacts(dt);
         SolveConstraints(dt);
         IntegratePositions(dt);
@@ -384,6 +409,17 @@ public class World
         else DebugDraw.Clear();
 
         StepCount++;
+    }
+
+    /// <summary>Rebuild the jointed-pair set: joined bodies skip collision entirely.</summary>
+    private void RebuildJointedPairs()
+    {
+        _jointedPairs.Clear();
+        foreach (var joint in _joints)
+        {
+            int idA = joint.BodyA.Id, idB = joint.BodyB.Id;
+            _jointedPairs.Add(idA < idB ? (idA, idB) : (idB, idA));
+        }
     }
 
     // --- Step pipeline ---
@@ -459,13 +495,7 @@ public class World
         var newContacts = new Dictionary<(int, int), Contact>(_contacts.Count);
         var newSensorOverlaps = new Dictionary<(int, int), SensorOverlap>();
 
-        // Rebuild the jointed-pair set: joined bodies skip collision entirely.
-        _jointedPairs.Clear();
-        foreach (var joint in _joints)
-        {
-            int idA = joint.BodyA.Id, idB = joint.BodyB.Id;
-            _jointedPairs.Add(idA < idB ? (idA, idB) : (idB, idA));
-        }
+        // The jointed-pair set is rebuilt at the top of Step (before CCD).
 
         foreach (var (rawA, rawB) in _broadphase.Pairs)
         {

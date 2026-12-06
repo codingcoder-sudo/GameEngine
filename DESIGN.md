@@ -279,6 +279,120 @@ Smoke-window-first ordering: settle the OpenTK/GLFW risk in the first milestone.
   grab/fling in the game layer (testable headless against a `World`), ends
   with a tiny visible scene.
 
+### M4e split — engine hardening (approved 2026-12-06)
+
+Two sub-milestones, each TDD (RED tests first), committed separately.
+User-approved decisions: TOI/bullet-sweep CCD (not speculative contacts,
+not motion clamp); soft solver scoped to contacts only; CCD first.
+
+#### M4e1 — CCD (time-of-impact sweep)
+
+> **Status: implemented & green (2026-12-06).** `World.Ccd.cs` + broadphase
+> `QueryAabb` + `Collision.Collide(Transform)` overload; `CcdTests` 6/6, full
+> suite 434/434. One deviation from the draft below: the t = 0 overlap skip is
+> per-target, not per-body (see step 4).
+
+Problem: a body moving further than the thinnest geometry per step tunnels
+through it, because the pipeline only tests overlap at discrete poses.
+
+Approach: per-step TOI sweep for fast bodies; roll the body back to the
+first-touching pose; the existing narrowphase + solver then handle the
+stop/bounce unchanged. No speculative contacts, no solver semantics change.
+
+World configuration:
+
+- `bool CcdEnabled { get; set; } = true;`
+- `float CcdMinSweepDistance { get; set; } = 0.2f;` — meters per step
+  (≈ 12 m/s at 60 Hz). A dynamic body whose `|LinearVelocity| * dt`
+  reaches the threshold is swept. One global threshold; false positives
+  only cost one cheap sweep, so no per-shape scaling.
+
+Pipeline change in `World.Step` (only insertion point):
+
+```
+IntegrateVelocities(dt)
+_broadphase.Build(_bodies)
+if (CcdEnabled) SweepFastBodies(dt)        // may clamp poses
+if (anyClamped) _broadphase.Build(_bodies) // re-propose pairs at clamped poses
+UpdateContacts(dt) → SolveConstraints(dt) → IntegratePositions(dt) → ...
+```
+
+The second `Build` runs only when a clamp happened (fast bodies are rare;
+zero extra cost on typical steps). It is required because a fast body's
+pre-move AABB may not overlap the target's, so the first `Build` never
+proposes the pair — after clamping, the rebuild makes the touch real.
+
+`SweepFastBodies(dt)` algorithm:
+
+1. Candidates: dynamic, enabled, awake bodies with displacement ≥ threshold.
+2. Swept AABB = union of current `WorldAabb` and the AABB at
+   `Position + LinearVelocity * dt`; query the broadphase for bodies in the
+   cells covering that range — new internal `QueryAabb(Aabb, List<Body>)` on
+   `SpatialHashBroadphase` (walk cells, dedupe body indices; bails out above
+   a cell-count cap so a pathological sweep costs nothing).
+3. Candidate filter (side-effect-free version of `ShouldPairCollide` rules):
+   enabled, not joint-connected, owns ≥ 1 non-sensor fixture, not self.
+4. Candidates already overlapping at t = 0 are skipped *individually* (the
+   existing pipeline owns those pairs) but do not veto the rest of the sweep.
+   Implemented as a per-target mark, not a whole-body skip: a crate resting on
+   the ground (SAT keeps separation == 0 touching contacts) must still be
+   swept against a wall further along its path. An early whole-body skip made
+   the M4e1 RED tests tunnel — fixed during GREEN.
+5. Otherwise binary-search t ∈ [0, 1], 12 iterations (≈ 1/4096 of a step;
+   sub-millimetre at 120 m/s), for the earliest t where any fixture pair
+   overlaps at the interpolated pose. Pose evaluation uses a new internal
+   `Collision.Collide(Fixture, Transform, Fixture, Transform, out Manifold)`
+   overload (public one delegates) — `Collide` only reads transforms today,
+   so no body-state mutation is needed. Angle stays constant (linear sweep).
+6. Earliest t* across candidates wins: set the body's `Position` to pose(t*)
+   via the internal setter (NOT `SetTransform` — `PreviousTransform` must
+   stay pre-move for render interpolation). Velocity is left untouched, so
+   the solver's restitution target still sees the approach speed. Residual
+   penetration at t* is ≤ search resolution (≈ mm), i.e. around `LinearSlop`
+   → no Baumgarte pop.
+7. At most one clamp per body per step.
+
+Documented v1 limits:
+
+- Linear sweeps only; pure angular tunneling (fast spin) not covered.
+- Targets are evaluated at their current pose (no predictive motion) —
+  conservative for fast-vs-slow; two mutually fast bodies are approximate
+  (processed in body-list order).
+- Kinematic targets are treated as static during the sweep.
+- Character controller probes are untouched; CCD applies to body velocity
+  like everything else, which also protects MouseGrab flings
+  (MaxSpeed 20 m/s ≈ 0.33 m/step crosses the default threshold).
+
+Tests — new `tests/Physics2D.Tests/CcdTests.cs`, RED first:
+
+1. Fast crate (~100 m/s) into a 1 m wall — no tunneling (RED today).
+2. Fast fall onto a thin (0.2 m) platform — no tunneling.
+3. Restitution preserved: high-speed bounce off a wall, no penetration.
+4. Sub-threshold bodies: identical trajectories with `CcdEnabled` true vs
+   false (drift guard).
+5. High-speed drop onto a crate pyramid — stable, no fall-through/explosion.
+6. 20 m/s body (MouseGrab max) into a wall — stays inside.
+7. Full suite green as regression gate. Note: the ~13 m/s scratch fast-fall
+   scenario crosses the default threshold and must keep passing.
+
+Risk: existing tests with bodies ≥ ~12 m/s could see position changes from
+clamping. Mitigation: the regression gate catches drift; if a test's intent
+is genuinely pre-CCD, pin it with `CcdEnabled = false` and document why.
+
+Housekeeping (last step of M4e1): migrate the valuable scenarios out of the
+scratch `SmokeReproTests.cs` into permanent test files, then delete it.
+
+#### M4e2 — TGS-soft contacts (detailed design after M4e1 lands)
+
+Scope (approved): contacts only; joints keep their Baumgarte bias (follow-up).
+
+- Replace the per-point Baumgarte bias with a compliant spring-damper
+  constraint (Box2D v3 formulation); softness exposed as a `World` parameter.
+- Optional velocity substepping with warm-started impulses between substeps.
+- RED benchmarks first: 10-box stack jitter/penetration metric; pop test on
+  support removal. Tune defaults so the existing suite stays green or gets
+  deliberate expectation updates.
+
 ## Risks / open items
 
 - OpenTK windowing: backend verified as GLFW 3.4 via XWayland (X0 socket present);
