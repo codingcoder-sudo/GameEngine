@@ -599,6 +599,49 @@ Outside the engine folder (per user request):
   - Full suite after fixes: **428/428** (Physics2D 212 incl. 12 scratch +
     Game2D 216). Sandbox builds clean with the ordering fix.
 
+- 2026-12-06 (M4e1 DONE — CCD, TDD red-green; housekeeping included):
+  - `src/Physics2D/World.Ccd.cs` (new partial): per-step TOI sweep for fast
+    bodies. After `IntegrateVelocities` + broadphase build, before
+    `UpdateContacts`: dynamic non-sensor bodies with `|v|·dt >=
+    CcdMinSweepDistance` get a swept-AABB broadphase query
+    (`SpatialHashBroadphase.QueryAabb`, dedupe via `_querySeen`, bail-out
+    cap `MaxQueryCells = 4096`); first touch found by 8-sample march +
+    12-iteration bisect on the angle-constant linear sweep
+    (`Collision.Collide(Fixture, Transform, Fixture, Transform, out
+    Manifold)` — new overload; Body overload delegates, no body mutation);
+    clamp via internal `Position` setter + `RefreshWorldAabb()` (NOT
+    SetTransform — keeps PreviousPosition pre-move, doesn't touch sleeping);
+    velocity untouched, solver zeroes normal velocity at the clamped contact.
+    Conditional broadphase rebuild only when a clamp happened.
+  - Config on `World`: `bool CcdEnabled = true`, `float
+    CcdMinSweepDistance = 0.2f` (m/step ≈ 12 m/s at 60 Hz).
+  - **Per-target t=0 skip (the GREEN-phase bug):** candidates already
+    overlapping at t=0 are skipped individually, not whole-body — a crate
+    resting on the ground (SAT keeps separation==0 contacts) must still be
+    swept against a wall further along its path. An early whole-body skip
+    made the RED tests tunnel; fixed with `_ccdTouchingAtStart` marks.
+  - `RebuildJointedPairs()` moved from `UpdateContacts` to top of `Step`
+    (CCD clamps poses before contacts are rebuilt).
+  - Tests: `CcdTests.cs` 6/6 (fast crate 100 m/s, fast fall onto 0.2 m
+    platform, restitution bounce, pyramid drop, MouseGrab 20 m/s guard,
+    drift guard: sub-threshold trajectories identical with CcdEnabled
+    true/false, precision 5 — no drift found, no pre-CCD pinning needed).
+  - Housekeeping: `SmokeReproTests.cs` (12 scratch tests) migrated →
+    `IntegrationScenarioTests.cs` (11 tests: step-pillar traversal, wall
+    blocking ×2, pyramid drop, crate-row Theory ×4, fast fall ~15 m/s
+    [crosses the CCD threshold — passes with CCD on], running drop,
+    pure-dynamic drop) then deleted. Bug-#2 repro NOT migrated (already
+    covered by `CharacterControllerTests.Jump_on_the_frame_after_
+    landing_only_works_when_Move_runs_first`). Migration fix: the scratch
+    "seam" case's `+0.4f` landed on crate 1's center, not the crate 0/1
+    seam — corrected to the true midpoint; the straddling player lands on
+    the crates and stays grounded.
+  - Full suite: **433/433** (Physics2D 217 + Game2D 216). Physics2D count
+    trail: 212 (incl. 12 scratch) → +6 CCD = 218 → migration (−12 scratch,
+    +11 integrated) = 217. Build clean (only the known ImageSharp
+    Debug-license warnings).
+  - Next: M4e2 TGS-soft contacts (detailed design after M4e1 lands).
+
 ## Open follow-ups (post-v1)
 
-- Tiled .tmx import, gamepad input, audio, island sleeping, CCD, TGS-soft solver.
+- Tiled .tmx import, gamepad input, audio, island sleeping, TGS-soft solver.
