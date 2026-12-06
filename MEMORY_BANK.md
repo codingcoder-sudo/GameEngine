@@ -513,6 +513,31 @@ Outside the engine folder (per user request):
     even with distinct names (`Button8`+`Last`) — list only one.
   - Next: M4d2 game-layer MouseGrab (velocity-steering drag, headless vs World).
 
+- 2026-12-06 (M4d2 DONE — MouseGrab, TDD red-green; committed 553e190 + next):
+  - `src/Game2D/MouseGrab.cs` (sealed class, headless, no GL): velocity-
+    steering drag, deliberately NOT a Physics2D joint. Knobs: `Gain` (1/s,
+    default 15 — desired speed = offset × Gain), `MaxSpeed` (default 20 m/s),
+    `DeadZone` (default 0.05 m — velocity zeroed inside, anti-jitter).
+    `TryGrab(world, worldPoint)` hit-tests via `World.QueryPoint` with
+    filter `Type != Static && !IsSensor` (so Dynamic AND Kinematic are
+    grabbable; overlaps → first in body/creation order wins; re-grab replaces
+    target). Grabs `WakeUp()` the body. `Update(cursorWorldPos)` — no dt —
+    called once per fixed step BEFORE `world.Step`: auto-releases if body
+    disabled, wakes sleeping bodies before steering (sleeping bodies are
+    skipped by integration), clamps to MaxSpeed preserving direction.
+    `Release()` leaves velocity untouched = fling.
+  - Usage: `grab.Update(camera.ScreenToWorld(input.MousePosition)); world.Step(dt);`
+  - Tests: `MouseGrabTests` (18) vs a real zero-gravity World. Suite:
+    Physics2D 199 + Game2D **216** = **415/415**.
+  - **FLOATING-POINT TEST GOTCHA:** `Assert.Equal(new Vec2(5,0), v)` failed
+    with "Expected: (5, 0) Actual: (5, 0)" — the clamp computes
+    `150 * (5/150)` which is inexact, and Vec2's ToString rounds the display.
+    Never assert exact equality on computed floats; use component-wise
+    `Assert.Equal(expected, actual, precision)`. (Exact assignment like
+    `= Vec2.Zero` is fine.)
+  - Next: M4d3 capstone Sandbox scene (character controller + camera follow +
+    mouse-draggable crates + tilemap + F1 debug + ESC exit) and user smoke run.
+
 ## Open follow-ups (post-v1)
 
 - Tiled .tmx import, gamepad input, audio, island sleeping, CCD, TGS-soft solver.
