@@ -538,6 +538,32 @@ Outside the engine folder (per user request):
   - Next: M4d3 capstone Sandbox scene (character controller + camera follow +
     mouse-draggable crates + tilemap + F1 debug + ESC exit) and user smoke run.
 
+- 2026-12-06 (M4d3 capstone written — awaits user hardware smoke run):
+  - `samples/Sandbox/Program.cs` fully rewritten as the M4d3 capstone scene:
+    1280x720 window; 80x20 tilemap level (ground, end walls, three one-way
+    platforms with tops at y = 4/7/4 — each ~3 m above the previous, jump
+    apex ~3.7 m so all reachable — 1 m solid step pillar at x 44-46, crate
+    pyramid at x ~ 56, two loose crates on platforms).
+  - Player: dynamic body at (4, 2) + `CharacterController` (auto 0.8x1.8 box,
+    FixedRotation). A/D = RunSpeed 6 m/s direct velocity, Space = Jump 8.5
+    m/s (grounded-gated by the controller). NOTE: `Width`/`Height` live on
+    `CharacterControllerDef`, NOT on the controller — scene uses matching
+    constants `PlayerWidth/PlayerHeight` for sprite stretch.
+  - Camera: `Target` = player pos + (0, 0.5) bias, `SmoothTime` 0.12 s,
+    `Update(dt)` per fixed step; viewport/PixelsPerMeter synced in OnEnter.
+  - MouseGrab wiring: `WasMousePressed(Left)` -> `TryGrab(world,
+    camera.ScreenToWorld(input.MousePosition))`; `WasMouseReleased(Left)` ->
+    `Release()` (fling); `Update(cursor)` once per fixed step before
+    `world.Step`. Edges persist across sub-steps within a frame (EndFrame is
+    per display frame) — repeat TryGrab/Release calls are harmless no-ops.
+  - F1 toggles `World.DebugDrawEnabled` (guard the DebugDraw.Draw call with
+    it — `PopulateDebugDraw` only runs when enabled, so the buffer goes
+    stale otherwise); ESC -> `Engine.RequestExit()`. Atlas extended to
+    128x32 with a "player" region (96,0) stretched to the 0.8x1.8 box.
+  - Build clean, full suite still 415/415. PENDING: user smoke run
+    (`env LC_ALL=en_IN.utf8 dotnet run --project "samples/Sandbox"`) —
+    movement, jump reachability, crate drag/fling, camera feel, F1, ESC.
+
 ## Open follow-ups (post-v1)
 
 - Tiled .tmx import, gamepad input, audio, island sleeping, CCD, TGS-soft solver.
