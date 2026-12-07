@@ -36,6 +36,14 @@ development of a pixel-art 2D game (genre undecided as of 2026-12-05).
   run OpenTK apps with `LC_ALL=en_IN.utf8` (installed). System locale change
   NOT applied (needs user approval). GLFW picks the Wayland backend when
   WAYLAND_DISPLAY is set (not XWayland as earlier assumed).
+  - Recurred 2026-12-07: user ran bare `dotnet run --project samples/Sandbox`
+    (the README lacked this note — now added). Reproduced with a minimal
+    window-creation probe; verified BOTH fixes: `LC_ALL=en_IN.utf8` AND
+    `LANG=en_IN.UTF-8` (en_IN.UTF-8 already installed; user env sets no
+    LC_CTYPE, so LANG drives it — the other LC_*=en_IN vars are non-ctype
+    categories). Permanent user-level fix proposed: `set -Ux LANG
+    en_IN.UTF-8` (fish universal) — pending user decision; do NOT change
+    shell config without approval.
 
 ## Layout
 

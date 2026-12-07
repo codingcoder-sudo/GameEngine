@@ -36,6 +36,12 @@ dotnet test PhysicsEngine.slnx       # 439 headless xUnit tests (223 Physics2D +
 dotnet run --project samples/Sandbox
 ```
 
+> **Wayland + locale note (this machine):** the default `en_IN` locale crashes
+> GLFW's XKB init (`Failed to create XKB compose table`). Run as
+> `env LC_ALL=en_IN.utf8 dotnet run --project samples/Sandbox`, or set
+> `LANG=en_IN.UTF-8` in your shell (both verified 2026-12-07; the locale is
+> already installed, no system change needed).
+
 Controls: **A/D** move · **Space** jump · **LMB** drag crates (release to
 fling) · **F1** physics debug draw · **ESC** quit.
 
