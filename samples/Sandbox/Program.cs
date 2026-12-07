@@ -1,4 +1,5 @@
-﻿using Game2D;
+﻿using System.Diagnostics;
+using Game2D;
 using Physics2D;
 using Physics2D.Math;
 using Physics2D.Shapes;
@@ -14,12 +15,65 @@ using SixLabors.ImageSharp.PixelFormats;
 
 Console.WriteLine("Controls: A/D move | Space jump | LMB drag crates | F1 physics debug | ESC quit");
 
+// Headless physics bench (M4e2 design: "measure in Sandbox"): drives the real
+// scene with no window and no GL — Update only, one fixed step per iteration —
+// and reports per-step cost across SubStepCount settings.
+// Usage: dotnet run --project samples/Sandbox -- --bench
+if (args.Contains("--bench"))
+{
+    RunBench();
+    return;
+}
+
 var engine = new Game2DEngine("Physics Engine - M4d3 Sandbox", 1280, 720);
 engine.PushScene(new SandboxScene());
 
 engine.Run();
 
 Console.WriteLine($"Simulated {engine.Time.Elapsed:F1}s of game time before exit.");
+
+static void RunBench()
+{
+    const int WarmupSteps = 120;
+    const int MeasuredSteps = 600; // 10 s of sim time per config
+    int[] subStepConfigs = { 1, 2, 4, 8 };
+
+    Console.WriteLine("Headless physics bench: real Sandbox scene, no window/GL, Update-only.");
+    Console.WriteLine($"Warmup {WarmupSteps} steps, then {MeasuredSteps} measured steps per config.");
+
+    foreach (int subSteps in subStepConfigs)
+    {
+        var engine = new Game2DEngine("bench", 1280, 720);
+        var scene = new SandboxScene();
+        engine.PushScene(scene);
+        scene.World.SubStepCount = subSteps;
+
+        float dt = scene.World.FixedTimeStep;
+        for (int i = 0; i < WarmupSteps; i++) scene.Update(dt);
+
+        double[] ms = new double[MeasuredSteps];
+        for (int i = 0; i < MeasuredSteps; i++)
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            scene.Update(dt);
+            ms[i] = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+        }
+
+        Array.Sort(ms);
+        Console.WriteLine(
+            $"SubStepCount {subSteps}: mean {ms.Average():F3} ms | median {ms[MeasuredSteps / 2]:F3} | " +
+            $"p99 {ms[(int)(MeasuredSteps * 0.99)]:F3} | min {ms[0]:F3} | max {ms[^1]:F3} " +
+            $"({scene.World.Bodies.Count} bodies)");
+    }
+
+    // Measured 2026-12-07 (Debug build, Ryzen 5 5600X, 52 bodies after
+    // tilemap run merging): mean ms/step 1 -> 0.132, 2 -> 0.136,
+    // 4 -> 0.176, 8 -> 0.256. The default (4) spends ~1% of a 16.6 ms
+    // frame on physics; even 8 substeps stay ~65x under budget. Debug is
+    // the conservative (slow) direction. Note: SubStepCount 1 also clamps
+    // ContactHertz (v3 order: min(hertz, 0.125/h)), so its behavior differs,
+    // not just speed.
+}
 
 file sealed class SandboxScene : Scene
 {
@@ -39,6 +93,9 @@ file sealed class SandboxScene : Scene
     private CharacterController _player = null!;
     private AtlasAsset? _atlas;
     private TilemapRenderer? _tileRenderer;
+
+    /// <summary>Bench hook: the scene's world (used by the --bench harness).</summary>
+    internal World World => _world;
 
     public override void OnEnter()
     {

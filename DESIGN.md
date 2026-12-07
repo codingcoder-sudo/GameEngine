@@ -592,8 +592,9 @@ bounce feel is gated by test 3 and may need the v3 stage later. Sub-mm rest
 changes expectations that encode the slop floor (tolerances mapped; RED
 confirms). 4 joint passes vs 8 could loosen jointed scenarios (knob: raise
 `SubStepCount`). Performance: 4 position integrations + transform writes per
-step, AABB refresh consolidated to once — measure in Sandbox. The CCD/gravity
-ordering delta is tiny but real; fallback documented above.
+step, AABB refresh consolidated to once — measured (see Implementation
+notes). The CCD/gravity ordering delta is tiny but real; fallback documented
+above.
 
 **Implementation notes (GREEN phase).** Deviations from the design sketch
 above and empirically-driven decisions, all measured:
@@ -646,18 +647,33 @@ above and empirically-driven decisions, all measured:
   CharacterControllerTests still cited `LinearSlop`/slop as the resting
   penetration mechanism; contacts no longer use slop (joints only since
   M4e2). Rest penetration is spring deflection, sub-millimetre at defaults.
+- **Performance measured** (the design's "measure in Sandbox"). New `--bench`
+  headless harness in Sandbox (`dotnet run --project samples/Sandbox -- --bench`)
+  drives the real scene — no window, no GL, one fixed update timed per
+  iteration, 120 warmup + 600 measured steps per config. Mean ms/step at
+  SubStepCount 1/2/4/8 = **0.132 / 0.136 / 0.176 / 0.256** (Debug build,
+  52 bodies after tilemap run merging, 2026-12-07). The default (4) spends
+  ~1% of a 16.6 ms frame on physics; sub-stepping's full cost over
+  single-step is +0.04 ms/step, and even 8 sub-steps stay ~65× under budget.
+  Debug is the conservative (slow) direction. No action needed.
 - **Result:** full suite 439/439 green (433 existing + 6 SoftContactTests),
   no env-var experiment toggles left in the code.
 
-## Risks / open items
+## Risks / open items (status 2026-12-07)
 
-- OpenTK windowing: backend verified as GLFW 3.4 via XWayland (X0 socket present);
-  if window creation fails at runtime, fall back and document (builder-review
-  decision: empirical choice, fallback allowed).
-- Per-tile static bodies would explode contact counts; mitigated by run merging.
-- Solver jitter on stacks: targeted by the M4e2 TGS-soft contacts design above
-  (RED stack metrics gate it); until then v1 accepts small jitter.
-- ImageSharp version/API drift: pin to a known major version.
+- ~~OpenTK windowing~~ — **resolved**: GLFW 3.4 via XWayland; window + GL
+  verified live on the user's machine (M4a smoke window, M4c5 full scene,
+  2026-12-06). No fallback needed.
+- ~~Per-tile static body explosion~~ — **mitigated as planned**:
+  `TileMap.BuildBodies` merges horizontal runs of equal type (sandbox scene:
+  52 bodies total).
+- ~~Solver jitter on stacks~~ — **resolved by M4e2**: TGS-soft contacts +
+  relax pass settle the 10-box stack (max |v| ≤ 0.010 with relax; ≈ 3e-05 at
+  step 180 after the wake pre-pass fix, vs 0.214 without relax).
+- ~~ImageSharp version/API drift~~ — **pinned**: 4.1.4 exact in Game2D.csproj.
+- Still open (documented follow-ups): joint softness (TGS for joints), v3-style
+  armed restitution stage (only if bounce feel needs it), and M5's visual
+  re-verification of the Sandbox on the new solver (user smoke run).
 
 ## Left to the builder
 

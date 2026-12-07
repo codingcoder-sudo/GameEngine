@@ -776,6 +776,32 @@ Outside the engine folder (per user request):
   - Next: M4f or game-layer work (joint softness / v3 restitution stage are
     the documented soft-contact follow-ups).
 
+- 2026-12-07 (M6 polish + sub-step perf measurement; pushed M4d1–M4e2 after
+  rebasing onto the user's README-description commit 1495611):
+  - **Perf measured** (the M4e2 design's "measure in Sandbox"): added a
+    `--bench` headless harness to Sandbox (`dotnet run --project samples/
+    Sandbox -- --bench`) — drives the real scene (no window/GL, Update-only,
+    one fixed step timed per iteration; 120 warmup + 600 measured steps per
+    config). Mean ms/step at SubStepCount 1/2/4/8 = **0.132 / 0.136 / 0.176 /
+    0.256** (Debug build, 52 bodies after tilemap run merging). Default (4)
+    ≈ 1% of a 16.6 ms frame; sub-stepping costs +0.04 ms/step over
+    single-step; even 8 sub-steps stay ~65× under budget. Numbers recorded in
+    DESIGN.md Implementation notes + a comment in Program.cs.
+  - **README.md rewritten** (M6): overview, requirements, build/test/run
+    commands (fish), sandbox controls + --bench, minimal game example
+    (compile-verified in a scratch project against the real API), feature
+    inventories, doc pointers. The user's description line is kept verbatim.
+    Facts verified while writing: joints have motors but NO limits (v1);
+    ImageSharp pinned exact 4.1.4; Camera is pure math (no Update needed
+    without a follow target).
+  - **DESIGN.md "Risks / open items" reconciled** (status 2026-12-07):
+    OpenTK windowing resolved (M4a/M4c5 live-verified), per-tile body
+    explosion mitigated (run merging), stack jitter resolved (M4e2),
+    ImageSharp pinned. Still open: joint softness, v3 restitution stage,
+    M5 visual re-verification.
+  - Remaining for M5: user smoke run (`dotnet run --project samples/Sandbox`)
+    to verify visuals/behavior on the new M4e2 solver.
+
 ## Open follow-ups (post-v1)
 
 - Tiled .tmx import, gamepad input, audio, island sleeping, joint softness
