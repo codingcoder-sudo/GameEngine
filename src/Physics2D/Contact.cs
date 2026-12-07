@@ -4,7 +4,9 @@ namespace Physics2D;
 
 /// <summary>
 /// Per-point cached contact data. Accumulated impulses are persisted across
-/// steps (warm starting) and matched by feature id.
+/// steps (warm starting) and matched by feature id. The soft-constraint state
+/// (fixed anchors, separation base, mass terms) is baked once per step by the
+/// world's prepare pass (M4e2 TGS soft contacts).
 /// </summary>
 internal struct ContactPoint
 {
@@ -20,11 +22,32 @@ internal struct ContactPoint
     /// <summary>Penetration depth along the normal at contact creation time.</summary>
     public float Penetration;
 
-    /// <summary>Baumgarte bias velocity for this step (clamped).</summary>
-    public float Bias;
-
     /// <summary>Restitution target separation velocity for this step.</summary>
     public float RestitutionTarget;
+
+    /// <summary>
+    /// Fixed anchor offset from body A's center, baked at step start (the
+    /// rotated local anchor). Used for velocity evaluation, mass terms,
+    /// impulse application and warm starting for the whole step.
+    /// </summary>
+    public Vec2 RA0;
+
+    /// <summary>Fixed anchor offset from body B's center, baked at step start.</summary>
+    public Vec2 RB0;
+
+    /// <summary>
+    /// Constant of the absolute separation form
+    /// <c>s = dot((posB − posA) + (RB0 − RA0), n) + K</c>, chosen so <c>s</c>
+    /// equals the step-start separation (<c>−Penetration</c>). Absolute and
+    /// drift-free across sub-steps.
+    /// </summary>
+    public float SeparationBase;
+
+    /// <summary>Effective mass along the normal at this point (1/kNormal; 0 if degenerate).</summary>
+    public float NormalMass;
+
+    /// <summary>Effective mass along the tangent at this point (1/kTangent; 0 if degenerate).</summary>
+    public float TangentMass;
 
     /// <summary>Accumulated normal impulse (warm starting state).</summary>
     public float NormalImpulse;
@@ -60,6 +83,19 @@ internal sealed class Contact
     /// for event diffing and warm-start continuity but receives no impulses.
     /// </summary>
     public bool Solve = true;
+
+    // --- TGS soft-constraint coefficients, baked once per step by the world's
+    // prepare pass from ContactHertz/ContactDampingRatio at the sub-step rate
+    // (static pairs are solved at 2× hertz). See DESIGN.md M4e2.
+
+    /// <summary>Soft bias rate <c>ω / (2ζ + h·ω)</c> (Box2D <c>b2MakeSoft</c>).</summary>
+    public float BiasRate;
+
+    /// <summary>Soft position-correction mass scale <c>c / (1 + c)</c>.</summary>
+    public float MassScale;
+
+    /// <summary>Soft impulse decay scale <c>1 / (1 + c)</c>.</summary>
+    public float ImpulseScale;
 
     public readonly ContactPoint[] Points = new ContactPoint[2];
 }

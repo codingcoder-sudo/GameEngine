@@ -42,7 +42,8 @@ public class OneWayPlatformTests
         for (int i = 0; i < 240; i++) world.Step(world.FixedTimeStep);
 
         // Rest center = platform top (0.25) + half height (0.5) = 0.75;
-        // LinearSlop (0.01) lets the box settle slightly into the surface.
+        // the soft contact's spring-damper settles the box less than a
+        // millimeter into the surface.
         Assert.InRange(box.Position.Y, 0.7f, 0.8f);
         Assert.Equal(0f, box.LinearVelocity.Y, 1);
     }
@@ -95,7 +96,7 @@ public class OneWayPlatformTests
 
         // Settle on top first.
         for (int i = 0; i < 120; i++) world.Step(world.FixedTimeStep);
-        // Ideal rest center 0.75; LinearSlop allows 0.01 of penetration.
+        // Ideal rest center 0.75; soft contacts settle sub-millimeter in.
         Assert.InRange(box.Position.Y, 0.7f, 0.8f);
 
         int started = 0, ended = 0;
@@ -115,7 +116,7 @@ public class OneWayPlatformTests
         for (int i = 0; i < 240; i++) world.Step(world.FixedTimeStep);
 
         Assert.Equal(1, started);
-        // Ideal rest center 0.75; LinearSlop allows 0.01 of penetration.
+        // Ideal rest center 0.75; soft contacts settle sub-millimeter in.
         Assert.InRange(box.Position.Y, 0.7f, 0.8f);
     }
 
@@ -136,7 +137,7 @@ public class OneWayPlatformTests
         // Impact speed ~12 m/s => ~0.2 m of travel per step; the gate's travel
         // allowance must catch the body instead of letting it tunnel through.
         Assert.True(minY > 0f, $"body tunnelled through the platform (min Y {minY})");
-        // Ideal rest center 0.75; LinearSlop allows 0.01 of penetration.
+        // Ideal rest center 0.75; soft contacts settle sub-millimeter in.
         Assert.InRange(box.Position.Y, 0.7f, 0.8f);
     }
 }

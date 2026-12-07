@@ -39,11 +39,16 @@ public class WorldTests
         var world = MakeWorld();
         var box = MakeBox(world, new Vec2(0, 10));
 
-        // 60 fixed steps of 1/60 s: v_n = g*n*dt, y = y0 + dt * sum(v_n)
+        // 60 fixed steps of 1/60 s. M4e2 integrates with sub-steps, so the
+        // semi-implicit Euler sum runs at the sub-step rate: N = 60*S
+        // sub-steps of h = dt/S, v_n = g*n*h, y = y0 + h * sum(v_n).
         for (int i = 0; i < 60; i++) world.Step(world.FixedTimeStep);
 
         float dt = world.FixedTimeStep;
-        float expected = 10f - 10f * dt * dt * (60f * 61f / 2f);
+        int s = world.SubStepCount;
+        float h = dt / s;
+        int n = 60 * s;
+        float expected = 10f - 10f * h * h * (n * (n + 1) / 2f);
         Assert.Equal(expected, box.Position.Y, 3);
     }
 
@@ -98,8 +103,12 @@ public class WorldTests
         world.Update(3f * world.FixedTimeStep);
         Assert.Equal(3, world.StepCount);
 
+        // Sub-stepped semi-implicit Euler: 3 steps * S sub-steps of h = dt/S.
         float dt = world.FixedTimeStep;
-        float expected = 10f - 10f * dt * dt * (1f + 2f + 3f);
+        int s = world.SubStepCount;
+        float h = dt / s;
+        int n = 3 * s;
+        float expected = 10f - 10f * h * h * (n * (n + 1) / 2f);
         Assert.Equal(expected, box.Position.Y, 3);
 
         // Less than one step elapsed: nothing happens.

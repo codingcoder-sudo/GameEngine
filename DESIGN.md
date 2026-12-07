@@ -384,9 +384,11 @@ scratch `SmokeReproTests.cs` into permanent test files, then delete it.
 
 #### M4e2 — TGS-soft contacts (design; no code until approved)
 
-> Status: design written, awaiting user review. Scope (approved earlier):
+> Status: implemented (GREEN; full suite 439/439). Scope (approved earlier):
 > contacts only; joints keep their Baumgarte bias (full joint softness is a
-> follow-up).
+> follow-up). Scope update adopted during implementation: the relax pass was
+> initially excluded but is empirically justified and adopted (see
+> Implementation notes below).
 
 **Problem.** The current solver removes penetration with a Baumgarte velocity
 bias (`0.2·invDt·(Pen − slop)`, capped at 10 m/s) inside one 8-iteration pass
@@ -400,10 +402,12 @@ and stacks settle without penetration pumping.
 **Anchor.** solver2d's `s2Solve_SoftStep` (the canonical minimal TGS Soft
 Step: loop, prepare, soft contact solve, warm start — all re-verified in full
 against source). Cross-checked against Box2D v3 sources; the v3-only extras
-are explicitly *not* in M4e2: speculative contacts (`s > 0` branch), the
-separate post-loop restitution stage, the relax pass, and joint softness.
-No hard-Baumgarte fallback path either — rollback is `git revert` (per-milestone
-commits), not a second solver.
+are explicitly *not* in M4e2: speculative contacts (`s > 0` branch — A/B
+tested during implementation and rejected, see Implementation notes), the
+separate post-loop restitution stage, and joint softness. The relax pass was
+also initially excluded but adopted on empirical evidence (see Implementation
+notes). No hard-Baumgarte fallback path either — rollback is `git revert`
+(per-milestone commits), not a second solver.
 
 **Sign-convention mapping.** s2/v3 store separation `s` (negative when
 penetrating); we store `Penetration = −separation` (positive when overlapping),
@@ -455,15 +459,20 @@ New per-point fields on `ContactPoint` (names indicative; s2-style):
 ```text
 CapturePreviousTransforms            (once)
 RebuildJointedPairs; Broadphase.Build; CCD sweep   (once, full dt)
+WakeSleepingBodies()                 (fixed-point wake pre-pass, top of
+                                      UpdateContacts; see Implementation notes)
 UpdateContacts                       (narrowphase + point refresh, once)
-PrepareSoftContacts                  (bake anchors, K, coefficients, mass)
+PrepareSoftContacts                  (bake anchors, K, coefficients, mass,
+                                      restitution targets)
+foreach joint: PrepareBodies(dt)     (once per step: cache anchors + bias)
 h = dt / SubStepCount
 repeat SubStepCount times:
     IntegrateVelocities(h)           (gravity + implicit damping per sub-step)
     WarmStartContacts()              (stored P at fixed anchors, every sub-step)
-    foreach joint: PrepareBodies(dt); SolveVelocityConstraints()
+    foreach joint: SolveVelocityConstraints()  (against cached state)
     SolveContactsSoft()              (soft normal + friction, one pass)
     IntegratePositionsSub(h)         (Position/Angle writes only)
+    SolveContactsSoft(useBias: false)  (relax pass, one per sub-step)
 RefreshAllWorldAabbs()               (once per step, moved out of integrate)
 UpdateSleeping(dt); ClearForces()
 ```
@@ -482,35 +491,52 @@ inside the loop.
 
 ```text
 s      = separation from the K form;  pen = max(−s, 0)
-push   = min(BiasRate·pen, MaxCorrectionVelocity)
+push   = min(BiasRate·pen, MaxCorrectionVelocity)    (0 when s > 0)
+target = RestitutionTarget > 0 ? RestitutionTarget : push   (replaces, not adds)
+bias   = −target
 vn     = dot(vB + ωB×rB0 − vA − ωA×rA0, n)
-target = MassScale·push + RestitutionTarget
-dnPn   = NormalMass·(target − vn) − ImpulseScale·Pn
+dnPn   = −NormalMass·(MassScale·vn + MassScale·bias) − ImpulseScale·Pn
 Pn     = max(Pn + dnPn, 0)            (accumulated, clamped ≥ 0)
 apply ΔP·n at the fixed anchors rA0/rB0
 ```
 
-This is algebraically identical to s2 line 128 and v3's soft push
-(`velocityBias = max(massScale·biasRate·s, −contactSpeed)`), with the cap
-reusing our `MaxCorrectionVelocity` (both references cap tighter — s2 at 2,
-v3 at 3 m/s — revisit only if deep-overlap separation ever explodes). The
+This is algebraically identical to s2 line 128
+(`impulse = −normalMass·massScale·(vn + bias) − impulseScale·Pn`) and v3's
+soft push (`velocityBias = max(massScale·biasRate·s, −contactSpeed)`), with
+the cap reusing our `MaxCorrectionVelocity` (both references cap tighter — s2
+at 2, v3 at 3 m/s — revisit only if deep-overlap separation ever explodes).
+`MassScale` is applied EXACTLY ONCE, in the impulse update (pre-scaling the
+raw push would square it — a RED-phase bug caught by cross-checking). The
 `−ImpulseScale·Pn` decay term cancels the warm start at the fixed point:
-steady-state `Pn = c·BiasRate·pen·NormalMass`, i.e. equilibrium penetration is
-sub-millimetre at defaults (≈ 0.3 mm estimate; RED confirms). No speculative
-branch: `s > 0` simply yields `pen = 0`, no push.
+steady-state `Pn = c·BiasRate·pen·NormalMass`, i.e. equilibrium penetration
+is sub-millimetre at defaults (spring deflection `g/ω²` ≈ 0.3 mm at hertz 30;
+`StaticRest_Penetration_IsSubMillimetre` confirms < 1 mm). No speculative
+branch: `s > 0` simply yields `pen = 0`, no push (A/B tested with the
+speculative branch enabled, rejected — see Implementation notes).
 
 **Friction** is unchanged in model (Coulomb, clamped by `Friction·Pn`,
 per-point normal-then-tangent order as today) but solved every sub-step at the
-fixed anchors. No relax pass (s2 `extraIterations = 0` path).
+fixed anchors — in both the biased and the relax pass, always as a hard solve
+(no soft coefficients), matching both references.
 
-**Restitution — decision: fold into the soft target** (keep today's
-`RestitutionTarget = −Restitution·vn` when `vn < −threshold`, sampled once at
-narrowphase). The solver drives `vn` toward the target; once reached, further
+**Restitution — decision: fold into the soft target, REPLACING the push**
+(keep `RestitutionTarget = −Restitution·vn` when `vn < −threshold`,
+re-baked from the pre-solve approach velocity each step in
+`PrepareSoftContacts`). The active target *replaces* the position push
+instead of adding to it (deviation from the design sketch's literal additive
+formula, reconciled here): at first contact a fast body is already
+penetrating by ~v·dt, and stacking the push on the bounce target injects
+extra energy (measured: effective e ≈ 0.66 for a configured 0.5). The bounce
+speed alone clears the penetration within the step; whatever is left over is
+resolved by the push on following steps, where `vn > 0` keeps the target at
+zero. The solver drives `vn` toward the target; once reached, further
 sub-steps add nothing (target met + Pn ≥ 0 clamp), so it cannot double-apply.
-Rationale: preserves existing bounce semantics and tests with minimal change.
 The v3-style separate post-loop stage (armed by approach velocity +
-compression-impulse/Poisson allowance) is a documented follow-up if bounce feel
-needs it.
+compression-impulse/Poisson allowance) is a documented follow-up if bounce
+feel needs it. Note: s2's `contact->restitution` is computed (mix law,
+contact.c) but never consumed by any solver — a vestigial Box2D-v2 field — so
+the anchor gives no guidance for relax × restitution; the relax skip in the
+Implementation notes below is our own design decision.
 
 **Slop — decision: do NOT subtract `LinearSlop` in the soft push** (neither
 reference does; slop belongs to hard position-correction paths). Resting
@@ -523,13 +549,17 @@ documented update. Stale Baumgarte/slop comments in touched code
 (`OneWayAllows`, OneWayPlatformTests) get reworded.
 
 **Joints** keep their exact mechanism (Baumgarte + warm start) but are solved
-every sub-step: `PrepareBodies(dt)` receives the **full-step** dt, so
-`bias = Baumgarte·invDt·err` still yields total position correction
-`Baumgarte·err` per step (N·h = dt — a per-sub-step `inv_h` bias would
-overshoot by SubStepCount×). Anchors re-derive from current transforms each
-sub-step (self-correcting, slightly more accurate than today's once-per-step).
-Warm-start impulses already persist across sub-steps via each joint's
-accumulated field.
+every sub-step. Mapping (implementation deviation from this design sketch,
+chosen to keep M4e1's joint structure intact): `PrepareBodies(dt)` runs
+**once per step** before the sub-step loop, receiving the **full-step** dt —
+it caches the step-start anchors and the bias `Baumgarte·invDt·err` (total
+position correction stays `Baumgarte·err` per step; N·h = dt — a per-sub-step
+`inv_h` bias would overshoot by SubStepCount×) and applies the warm-start
+impulse once. `SolveVelocityConstraints()` then runs every sub-step against
+that cached state. The sketch had anchors re-derived each sub-step;
+once-per-step caching is consistent with the fixed-anchor treatment of
+contacts and leaves joint behaviour within a step unchanged. Warm-start
+impulses persist across sub-steps via each joint's accumulated field.
 
 **Unchanged:** CCD (once per step, pre-sub-step), broadphase/narrowphase (once
 per step — sub-steps solve against step-start contacts with tracked
@@ -564,6 +594,60 @@ confirms). 4 joint passes vs 8 could loosen jointed scenarios (knob: raise
 `SubStepCount`). Performance: 4 position integrations + transform writes per
 step, AABB refresh consolidated to once — measure in Sandbox. The CCD/gravity
 ordering delta is tiny but real; fallback documented above.
+
+**Implementation notes (GREEN phase).** Deviations from the design sketch
+above and empirically-driven decisions, all measured:
+
+- **Relax pass adopted** (scope update). solver2d runs a relax pass inside
+  every sub-step, after position integration: a hard velocity solve
+  (`useBias = false` — massScale 1, impulseScale 0, no position push) that
+  strips warm-start overshoot from resting contacts. The anchor's sample
+  enables it by default (`extraIterations > 0`; the sample's
+  `secondaryIterations = 2` only gates it on — the soft-step solver has no
+  inner relax loop, so it runs exactly one pass per sub-step). A/B on the
+  10-box stack: max |v| 0.214 → ≤ 0.010 with it on. Implemented as one
+  unconditional pass per sub-step, contacts only (joints keep Baumgarte per
+  scope).
+- **Relax skips points with an armed restitution target.** Relax's premise
+  ("normal velocity at a contact is warm-start overshoot") does not hold
+  mid-bounce: with relax on, the pass hard-solved vn→0 for every point,
+  erasing the bounce the biased pass had just applied within the same
+  sub-step (measured: apex collapse — `Restitution_BounceHeight_Preserved`
+  failed with relax on, passed with it off). Points with
+  `RestitutionTarget > 0` now skip the normal solve in the relax pass
+  (friction still runs, Coulomb-clamped by the biased pass's normal
+  impulse); the target disarms itself once the body separates
+  (`vn >= −threshold` in `PrepareSoftContacts`), so the skip is
+  self-limiting. solver2d has no restitution in its solver, so it offers no
+  anchor for this case — our own design decision.
+- **Speculative contacts A/B tested and rejected.** With the `s > 0`
+  speculative branch enabled (the anchor's behavior in BOTH passes), the
+  spec-only stack never settled (sustained max |v| 0.5–0.76). We keep the
+  non-speculative handling: `push = 0` for `s > 0`, and the relax pass
+  applies regardless of `s`'s sign (the anchor instead routes `s > 0` to the
+  speculative branch in both passes — documented deviation, do not reopen).
+- **Sleep/wake limit cycle fixed.** Sub-stepping exposed a 45-step breathing
+  cycle in the stack: pair iteration order in `UpdateContacts` made
+  `(box0, ground)` inactive (carried, Solve = false) while box 0 still slept,
+  before `(box0, box1)` woke it — box 0 woke unsupported and the stack
+  collapsed (max |v| 0.314 at step 52). Fix: a fixed-point
+  `WakeSleepingBodies()` pre-pass over all broadphase pairs (excluding
+  jointed pairs) runs before any pair activity is decided;
+  `ShouldPairCollide` is now a pure query (wake side effects removed, via a
+  `TryWake` helper). Result: step-52 spike 0.314 → 0.0029 (>100×), no
+  periodic spikes over 200 steps, sleepers accumulate again (1 → 3 → 5),
+  step-180 max |v| ≈ 3e-05.
+- **WorldTests kinematics updated deliberately.** The two free-fall tests
+  encoded single-step-per-frame Euler sums; sub-stepping changes the discrete
+  trajectory (1 s fall: 4.917 → 4.979 m, closer to the continuum 5.0; 3-step
+  test: 9.983 → 9.986 m). Expectations are now derived from
+  `world.SubStepCount`, so they stay correct for any sub-step count.
+- **Stale slop comments reworded.** OneWayPlatformTests (4×), CcdTests,
+  CharacterControllerTests still cited `LinearSlop`/slop as the resting
+  penetration mechanism; contacts no longer use slop (joints only since
+  M4e2). Rest penetration is spring deflection, sub-millimetre at defaults.
+- **Result:** full suite 439/439 green (433 existing + 6 SoftContactTests),
+  no env-var experiment toggles left in the code.
 
 ## Risks / open items
 

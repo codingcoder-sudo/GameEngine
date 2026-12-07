@@ -17,8 +17,11 @@ development of a pixel-art 2D game (genre undecided as of 2026-12-05).
 - Rendering: OpenTK 4.x, OpenGL 3.3 core. PNG loading via SixLabors.ImageSharp
   (Game2D only).
 - Units: meters, PixelsPerMeter = 32 default, Y-up internally.
-- Solver: sequential impulses, warm starting, Baumgarte bias in the velocity
-  solver (no separate position pass); 8 velocity iterations; fixed 60 Hz.
+- Solver (updated at M4e2): TGS-soft contacts — sub-stepping (4×/step) instead
+  of iterations, warm starting every sub-step at fixed anchors, soft
+  spring–damper normal constraints with folded restitution, one relax pass per
+  sub-step; joints keep Baumgarte bias (joint softness = follow-up); fixed
+  60 Hz. See the M4e2 entries + DESIGN.md for the full picture.
 - Design doc: `DESIGN.md` in project root.
 
 ## Environment facts (verified 2026-12-05)
@@ -692,6 +695,89 @@ Outside the engine folder (per user request):
   - Next: user reviews design (restitution + slop choices flagged); after
     approval implement TDD red-green, commit separately (do not push).
 
+- 2026-12-07 (M4e2 DONE — TGS-soft contacts, TDD red-green; full suite
+  **439/439**: Physics2D 223 = 217 + 6 SoftContactTests, Game2D 216; design
+  commit 3accedd, implementation committed separately, NOT pushed):
+  - GREEN pipeline (World.cs): per step — CCD, `WakeSleepingBodies()`
+    pre-pass, UpdateContacts, `PrepareSoftContacts` (bake anchors/K/
+    coefficients/restitution targets), joints `PrepareBodies(dt)` once; then
+    per sub-step: IntegrateVelocities(h) → WarmStartContacts → joints
+    SolveVelocityConstraints → `SolveContactsSoft` → IntegratePositionsSub →
+    `SolveContactsSoft(useBias: false)` (relax). Gravity lives inside the
+    sub-step loop; AABB refresh consolidated to once per step.
+  - Algebra (cross-checked vs solver2d s2Solve_SoftStep:128 + Box2D v3.2.0):
+    `push = min(BiasRate·max(−s,0), MaxCorrectionVelocity)` raw;
+    `bias = −target`; `dnPn = −NormalMass·(MassScale·vn + MassScale·bias)
+    − ImpulseScale·Pn`; Pn clamped ≥ 0; **MassScale applied EXACTLY ONCE**
+    (double-application was a RED-phase bug caught by cross-checking).
+    s2 coefficients verified identical (ω=2π·hertz, a1=2ζ+hω, c=hωa1,
+    biasCoefficient=ω/a1 raw, ImpulseScale=1/(1+c), MassScale=c·ImpulseScale);
+    separation K-form verified identical to s2 `adjustedSeparation`; warm-start
+    semantics verified (re-applies stored P·n/t at baked anchors every
+    sub-step without resetting NormalImpulse). Hertz clamp order = v3 order
+    (clamp base to min(hertz, 0.125·inv_h) FIRST, then 2× for static pairs).
+  - **Restitution fold = REPLACEMENT** (deviation from the design sketch's
+    literal additive formula): an armed RestitutionTarget replaces the
+    position push; adding injects energy (measured effective e ≈ 0.66 for
+    configured 0.5). Target re-baked every step in PrepareSoftContacts from
+    the pre-solve approach velocity, gated by RestitutionVelocityThreshold;
+    self-disarms once the body separates. DESIGN.md reconciled.
+  - **Relax pass ADOPTED (scope update, empirically justified):** one pass
+    per sub-step after position integration, contacts only (joints keep
+    Baumgarte per scope). Anchor semantics verified (solve_soft_step.c:106–
+    119: useBias=false → bias=0, massScale=1, impulseScale=0 for s ≤ 0).
+    A/B on the 10-box stack: max |v| 0.214 → ≤ 0.010. Anchor iteration-count
+    fact (settles 1-vs-2 passes): solver2d gates relax on `extraIterations
+    > 0` and runs it EXACTLY ONCE per sub-step — the sample's
+    `secondaryIterations = 2` only enables it (no inner relax loop; same in
+    solve_tgs_soft.c). One unconditional pass = anchor default behavior.
+  - **Relax × restitution skip (our own design decision — no anchor
+    guidance):** relax skips the normal solve for points with an armed
+    RestitutionTarget (friction still runs). Without it, relax hard-solves
+    vn→0 for every point, erasing the bounce the biased pass applied in the
+    same sub-step → apex collapse (Restitution_BounceHeight_Preserved failed
+    with relax on, passed off). solver2d's `contact->restitution` is
+    vestigial (computed by the mix law in contact.c, never consumed by any
+    solver — Box2D-v2 leftover), so the anchor offers no guidance here.
+  - **Speculative contacts A/B tested and REJECTED (final):** with the
+    `s > 0` speculative branch on, the spec-only stack never settled
+    (sustained max |v| 0.5–0.76). Keep non-speculative handling: push = 0
+    for s > 0; relax applies regardless of s's sign (anchor routes s > 0 to
+    the speculative branch in BOTH passes — documented deviation, do not
+    reopen). Env-var experiment toggles + DiagStackTrace.cs removed before
+    commit.
+  - **Sleep/wake limit cycle FIXED:** sub-stepping exposed a 45-step breathing
+    cycle (stack collapse at step 52, max |v| 0.314). Root cause: pair
+    iteration order in UpdateContacts made `(box0, ground)` inactive (carried,
+    Solve=false) while box 0 still slept, BEFORE `(box0, box1)` woke it —
+    box 0 woke unsupported. Fix: fixed-point `WakeSleepingBodies()` pre-pass
+    over all broadphase pairs (excluding jointed pairs) runs before ANY pair
+    activity is decided; `ShouldPairCollide` is now a pure query (wake side
+    effects removed via `TryWake`). Verified: spike 0.314 → 0.0029 (>100×),
+    no periodic spikes over 200 steps, sleepers accumulate (1→3→5), step-180
+    max |v| ≈ 3e-05.
+  - **Joint mapping deviation (documented):** `PrepareBodies(dt)` ONCE per
+    step (caches step-start anchors + full-step Baumgarte bias, applies
+    warm-start once), `SolveVelocityConstraints()` every sub-step against the
+    cached state — keeps M4e1's joint structure intact. The design sketch's
+    "anchors re-derived each sub-step" was NOT implemented.
+  - Rest penetration = spring deflection g/ω² ≈ 0.07 mm (static pairs at
+    2× hertz) / ≈ 0.28 mm (dynamic-dynamic) — sub-millimetre, confirmed by
+    StaticRest_Penetration_IsSubMillimetre. (An earlier g·h/BiasRate ≈ 2.4 mm
+    estimate was wrong; spring-deflection view + test agree.)
+  - Test updates (deliberate, called out): WorldTests' two free-fall tests
+    encoded single-step-per-frame Euler sums — expectations now derived from
+    `world.SubStepCount` (1 s fall 4.917 → 4.979 m, closer to continuum 5.0;
+    3-step test 9.983 → 9.986 m). Stale slop comments reworded in
+    OneWayPlatformTests (4×), CcdTests, CharacterControllerTests (contacts
+    no longer use LinearSlop — joints only). All other pinned tolerances
+    held unchanged (OneWay 4× Y∈[0.7,0.8], Ccd X∈[8.8,9.05], char-controller
+    wall X∈[2.05,2.12], DebugDrawTests).
+  - Next: M4f or game-layer work (joint softness / v3 restitution stage are
+    the documented soft-contact follow-ups).
+
 ## Open follow-ups (post-v1)
 
-- Tiled .tmx import, gamepad input, audio, island sleeping, TGS-soft solver.
+- Tiled .tmx import, gamepad input, audio, island sleeping, joint softness
+  (TGS for joints — M4e2 did contacts only; joints keep Baumgarte), v3-style
+  armed restitution stage (only if bounce feel needs it).

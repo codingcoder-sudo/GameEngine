@@ -93,7 +93,7 @@ public class CharacterControllerTests
             world.Step(world.FixedTimeStep);
         }
 
-        // 4 m/s for one second; the solver's slop and friction make it slightly less.
+        // 4 m/s for one second; ground friction makes it slightly less.
         Assert.InRange(body.Position.X - startX, 3.7f, 4.1f);
         Assert.True(cc.IsGrounded);
     }

@@ -9,13 +9,15 @@ namespace Physics2D;
 
 /// <summary>
 /// The physics simulation: owns bodies, runs the fixed-step pipeline
-/// (integrate velocities -&gt; broadphase -&gt; narrowphase -&gt; solve -&gt;
-/// integrate positions -&gt; sleeping) and caches contacts for warm starting.
+/// (broadphase -&gt; narrowphase -&gt; soft-contact prepare -&gt; sub-stepped
+/// solve {integrate velocities -&gt; warm start -&gt; solve -&gt; integrate
+/// positions} -&gt; sleeping) and caches contacts for warm starting.
 /// </summary>
 public partial class World
 {
     // Solver tuning (Box2D-lite style). Shared with joints via internal access.
-    private const int VelocityIterations = 8;
+    // BaumgarteFactor/LinearSlop serve the joints only since M4e2 (contacts
+    // are TGS-soft); MaxCorrectionVelocity caps the soft contact push.
     internal const float BaumgarteFactor = 0.2f;
     internal const float LinearSlop = 0.01f;
     internal const float MaxCorrectionVelocity = 10f;
@@ -68,6 +70,45 @@ public partial class World
     /// every moving body; disable entirely with <see cref="CcdEnabled"/>.
     /// </summary>
     public float CcdMinSweepDistance { get; set; } = 0.2f;
+
+    /// <summary>
+    /// Softness of the contact constraints in hertz: each contact point behaves
+    /// like a spring-damper pushing at this frequency (Box2D v3 default: 30).
+    /// Lower values are squishier; higher values are stiffer. The setter
+    /// rejects values ≤ 0 — a zero-frequency constraint does nothing, so fail
+    /// fast instead of silently passing contacts through.
+    /// </summary>
+    public float ContactHertz
+    {
+        get => _contactHertz;
+        set
+        {
+            if (value <= 0f)
+                throw new ArgumentOutOfRangeException(nameof(value), "Contact hertz must be positive.");
+            _contactHertz = value;
+        }
+    }
+
+    private float _contactHertz = 30f;
+
+    /// <summary>
+    /// Damping ratio of the soft contact constraints (Box2D v3 default: 10).
+    /// </summary>
+    public float ContactDampingRatio { get; set; } = 10f;
+
+    /// <summary>
+    /// Number of TGS soft sub-steps per fixed step (Box2D v3 default: 4).
+    /// Sub-stepping replaces the old velocity iterations: every sub-step
+    /// integrates velocities, warm-starts and solves contacts and joints, then
+    /// integrates positions. Values ≤ 0 are clamped to 1.
+    /// </summary>
+    public int SubStepCount
+    {
+        get => _subStepCount;
+        set => _subStepCount = value < 1 ? 1 : value;
+    }
+
+    private int _subStepCount = 4;
 
     /// <summary>Meters per pixel-scale unit, consumed by the rendering/game layers.</summary>
     public float PixelsPerMeter { get; set; } = 32f;
@@ -386,7 +427,6 @@ public partial class World
     {
         foreach (var body in _bodies) body.CapturePreviousTransform();
 
-        IntegrateVelocities(dt);
         RebuildJointedPairs();
 
         _broadphase.Build(_bodies);
@@ -395,12 +435,70 @@ public partial class World
         // The broadphase is rebuilt only when a clamp happened: a fast body's
         // pre-move AABB may not overlap its target's, so the first Build never
         // proposed the pair — after clamping, the rebuild makes the touch real.
+        // Note (M4e2): gravity now lives inside the sub-step loop, so the sweep
+        // sees pre-gravity velocities — off by at most g*dt (~0.16 m/s) against
+        // a ~12 m/s sweep threshold.
         if (CcdEnabled && SweepFastBodies(dt))
             _broadphase.Build(_bodies);
 
         UpdateContacts(dt);
-        SolveConstraints(dt);
-        IntegratePositions(dt);
+        PrepareSoftContacts(dt);
+
+        // Joint per-step prepare: full-dt anchors/bias and ONE warm start
+        // (joints keep their Baumgarte bias; softness for joints is a
+        // follow-up). The cached state is then re-solved every sub-step.
+        foreach (var joint in _joints)
+        {
+            if (!IsActive(joint.BodyA) && !IsActive(joint.BodyB))
+            {
+                if (!joint.MotorEnabled) continue;
+                if (joint.BodyA.Type == BodyType.Dynamic) joint.BodyA.WakeUp();
+                if (joint.BodyB.Type == BodyType.Dynamic) joint.BodyB.WakeUp();
+            }
+            WakeJointPartner(joint);
+            joint.PrepareBodies(dt);
+        }
+
+        // TGS soft sub-stepping (M4e2): instead of iterating the velocity
+        // constraints, integrate and solve at a higher rate. Each sub-step:
+        // gravity/forces -> contact warm start -> joints -> soft contacts ->
+        // positions -> relax.
+        float h = dt / SubStepCount;
+        for (int substep = 0; substep < SubStepCount; substep++)
+        {
+            IntegrateVelocities(h);
+            WarmStartContacts();
+
+            foreach (var joint in _joints)
+            {
+                if (!IsActive(joint.BodyA) && !IsActive(joint.BodyB)) continue;
+                joint.SolveVelocityConstraints();
+            }
+
+            SolveContactsSoft();
+            IntegratePositionsSub(h);
+
+            // Relax pass (solver2d s2Solve_SoftStep): one hard velocity solve
+            // per sub-step after position integration — no position push, no
+            // impulse decay. It removes the warm-start overshoot the biased
+            // pass leaves in resting contacts (measured on a 10-box stack:
+            // max |v| 0.214 -> <= 0.010). The anchor gates this on
+            // extraIterations > 0 and runs it exactly once per sub-step — the
+            // sample's secondaryIterations = 2 only ENABLES it; the soft-step
+            // solver has no inner relax loop — so one unconditional pass
+            // matches anchor default behavior. Contacts only: joints keep
+            // their Baumgarte bias per M4e2 scope.
+            SolveContactsSoft(useBias: false);
+        }
+
+        // Single AABB refresh for the whole step (the broadphase is already
+        // built; consumers of WorldAabb run on the next step or in debug draw).
+        foreach (var body in _bodies)
+        {
+            if (body.Type == BodyType.Static || !body.Enabled || body.IsSleeping) continue;
+            body.RefreshWorldAabb();
+        }
+
         UpdateSleeping(dt);
 
         foreach (var body in _bodies) body.ClearForces();
@@ -442,6 +540,50 @@ public partial class World
         }
     }
 
+    /// <summary>
+    /// Wake pre-pass for the contact pipeline: a sleeping dynamic body that
+    /// touches an awake dynamic/kinematic body wakes up. Runs to a fixed point
+    /// over all broadphase pairs so the wake propagates through chains of
+    /// sleeping bodies and EVERY pair below observes one consistent sleep
+    /// state for the whole step. Deciding wakes lazily inside
+    /// <see cref="ShouldPairCollide"/> instead leaks pair iteration order into
+    /// the sleep state: a body woken late in the loop still has its earlier
+    /// pairs (e.g. the ground contact beneath it) marked inactive, so it wakes
+    /// without support, sinks under the stack above, and the whole stack
+    /// collapses — observed as a periodic jitter spike in tall stacks.
+    /// Mirrors Box2D's island-wide wake semantics. Jointed pairs are excluded
+    /// here (joints wake their partners separately in Step).
+    /// </summary>
+    private void WakeSleepingBodies()
+    {
+        bool wokeAny;
+        do
+        {
+            wokeAny = false;
+            foreach (var (a, b) in _broadphase.Pairs)
+            {
+                if (TryWake(a, b)) wokeAny = true;
+                if (TryWake(b, a)) wokeAny = true;
+            }
+        }
+        while (wokeAny);
+    }
+
+    /// <summary>Wake <paramref name="sleeper"/> if <paramref name="neighbor"/> is awake and non-static.</summary>
+    private bool TryWake(Body sleeper, Body neighbor)
+    {
+        if (!sleeper.IsSleeping || sleeper.Type != BodyType.Dynamic || !sleeper.Enabled) return false;
+        if (!neighbor.Enabled) return false;
+        if (neighbor.Type == BodyType.Static || neighbor.IsSleeping) return false;
+
+        int idA = sleeper.Id < neighbor.Id ? sleeper.Id : neighbor.Id;
+        int idB = sleeper.Id < neighbor.Id ? neighbor.Id : sleeper.Id;
+        if (_jointedPairs.Contains((idA, idB))) return false;
+
+        sleeper.WakeUp();
+        return true;
+    }
+
     private bool ShouldPairCollide(Body a, Body b)
     {
         if (!a.Enabled || !b.Enabled) return false;
@@ -452,9 +594,9 @@ public partial class World
         int idB = a.Id < b.Id ? b.Id : a.Id;
         if (_jointedPairs.Contains((idA, idB))) return false;
 
-        // An awake dynamic/kinematic body touching a sleeping body wakes it.
-        if (a.IsSleeping && !b.IsSleeping && b.Type != BodyType.Static) a.WakeUp();
-        if (b.IsSleeping && !a.IsSleeping && a.Type != BodyType.Static) b.WakeUp();
+        // Sleep/wake consistency is established by the WakeSleepingBodies
+        // pre-pass in UpdateContacts BEFORE any pair is evaluated, so this
+        // method stays a pure query (no wake side effects here).
 
         // Only solve pairs with at least one active body (awake dynamic or
         // kinematic). A sleeping body resting on static geometry must not
@@ -470,8 +612,8 @@ public partial class World
     /// the mover's bottom was at or above the fixture's top surface at the end
     /// of the previous step (reconstructed from velocity, since
     /// PreviousPosition still equals Position at this point in the step). An
-    /// established contact is kept unconditionally: the solver's Baumgarte
-    /// separation velocity after a catch would otherwise read as "rising" and
+    /// established contact is kept unconditionally: the soft contacts'
+    /// separation push after a catch would otherwise read as "rising" and
     /// drop the contact, letting the body sink back through the platform.
     /// </summary>
     private static bool OneWayAllows(
@@ -496,6 +638,11 @@ public partial class World
         var newSensorOverlaps = new Dictionary<(int, int), SensorOverlap>();
 
         // The jointed-pair set is rebuilt at the top of Step (before CCD).
+
+        // Wake pre-pass: must complete BEFORE any pair activity is decided
+        // below, or pair iteration order leaks into the sleep state (see
+        // WakeSleepingBodies for the failure mode this prevents).
+        WakeSleepingBodies();
 
         foreach (var (rawA, rawB) in _broadphase.Pairs)
         {
@@ -686,153 +833,241 @@ public partial class World
     }
 
     /// <summary>
-    /// Solves contacts and joints in one sequential-impulse pass: per-step
-    /// targets and warm starts first, then all constraints are iterated
-    /// together so contacts and joints converge against each other.
+    /// Bakes the per-step soft-constraint state for every solved contact:
+    /// fixed anchors, the absolute-separation base, mass terms, the
+    /// restitution target, and the soft coefficients derived from
+    /// <see cref="ContactHertz"/>/<see cref="ContactDampingRatio"/> at the
+    /// sub-step rate (pairs involving a static or kinematic body are solved at
+    /// 2× hertz, matching Box2D v3). See DESIGN.md "M4e2".
     /// </summary>
-    private void SolveConstraints(float dt)
+    private void PrepareSoftContacts(float dt)
     {
-        float invDt = dt > 0f ? 1f / dt : 0f;
+        float h = dt / SubStepCount;
+        float invH = h > 0f ? 1f / h : 0f;
 
-        // Contact per-step targets + warm start.
         foreach (var contact in _contacts.Values)
         {
             if (!contact.Solve) continue; // inactive pair: retained, not solved
 
+            // Hertz clamp (Box2D v3 order): clamp the configured hertz to an
+            // eighth of the sub-step rate FIRST, then double it for pairs with
+            // an immovable body (InvMass == 0 covers static and kinematic) —
+            // those converge faster against a fixed partner.
+            float hertz = ContactHertz;
+            float maxHertz = 0.125f * invH;
+            if (hertz > maxHertz) hertz = maxHertz;
+            if (contact.BodyA.InvMass == 0f || contact.BodyB.InvMass == 0f) hertz *= 2f;
+
+            // Soft-constraint coefficients (b2MakeSoft): with ω = 2π·hertz,
+            // a1 = 2ζ + h·ω and c = h·ω·a1 —
+            // BiasRate = ω/a1, ImpulseScale = 1/(1+c), MassScale = c/(1+c).
+            float omega = 2f * MathF.PI * hertz;
+            float a1 = 2f * ContactDampingRatio + h * omega;
+            float c = h * omega * a1;
+            contact.BiasRate = omega / a1;
+            contact.ImpulseScale = 1f / (1f + c);
+            contact.MassScale = c * contact.ImpulseScale;
+
             var transformA = contact.BodyA.GetTransform();
             var transformB = contact.BodyB.GetTransform();
+            Vec2 normal = contact.Normal;
+            Vec2 tangent = new(normal.Y, -normal.X);
+            Vec2 posDelta = contact.BodyB.Position - contact.BodyA.Position;
+
+            for (int i = 0; i < contact.PointCount; i++)
+            {
+                var point = contact.Points[i];
+                point.RA0 = transformA.ToWorld(point.LocalAnchorA) - contact.BodyA.Position;
+                point.RB0 = transformB.ToWorld(point.LocalAnchorB) - contact.BodyB.Position;
+
+                // Restitution target from the pre-solve approach velocity.
+                Vec2 vRel = PointVelocity(contact.BodyB, point.RB0) - PointVelocity(contact.BodyA, point.RA0);
+                float vn = Vec2.Dot(vRel, normal);
+                point.RestitutionTarget =
+                    vn < -RestitutionVelocityThreshold ? -contact.Restitution * vn : 0f;
+
+                // Separation base K of the absolute form
+                // s = dot((posB − posA) + (RB0 − RA0), n) + K, chosen so s
+                // equals the step-start separation (−Penetration). Absolute
+                // positions make s drift-free across sub-steps.
+                float separation0 = -point.Penetration;
+                point.SeparationBase =
+                    separation0 - Vec2.Dot(posDelta + (point.RB0 - point.RA0), normal);
+
+                // Mass terms at the baked anchors (1/k; 0 when degenerate).
+                float crossAN = Vec2.Cross(point.RA0, normal);
+                float crossBN = Vec2.Cross(point.RB0, normal);
+                float kNormal = contact.BodyA.InvMass + contact.BodyB.InvMass
+                    + contact.BodyA.InvInertia * crossAN * crossAN
+                    + contact.BodyB.InvInertia * crossBN * crossBN;
+                point.NormalMass = kNormal > 0f ? 1f / kNormal : 0f;
+
+                float crossAT = Vec2.Cross(point.RA0, tangent);
+                float crossBT = Vec2.Cross(point.RB0, tangent);
+                float kTangent = contact.BodyA.InvMass + contact.BodyB.InvMass
+                    + contact.BodyA.InvInertia * crossAT * crossAT
+                    + contact.BodyB.InvInertia * crossBT * crossBT;
+                point.TangentMass = kTangent > 0f ? 1f / kTangent : 0f;
+
+                contact.Points[i] = point;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Re-applies the accumulated contact impulses at the baked anchors. Runs
+    /// at the start of every sub-step (TGS soft step), so each sub-step begins
+    /// from the previous one's converged impulses.
+    /// </summary>
+    private void WarmStartContacts()
+    {
+        foreach (var contact in _contacts.Values)
+        {
+            if (!contact.Solve) continue;
+
             Vec2 normal = contact.Normal;
             Vec2 tangent = new(normal.Y, -normal.X);
 
             for (int i = 0; i < contact.PointCount; i++)
             {
                 var point = contact.Points[i];
-                Vec2 rA = transformA.ToWorld(point.LocalAnchorA) - contact.BodyA.Position;
-                Vec2 rB = transformB.ToWorld(point.LocalAnchorB) - contact.BodyB.Position;
-
-                // Restitution target from the pre-solve approach velocity.
-                Vec2 vRel = PointVelocity(contact.BodyB, rB) - PointVelocity(contact.BodyA, rA);
-                float vn = Vec2.Dot(vRel, normal);
-                point.RestitutionTarget =
-                    vn < -RestitutionVelocityThreshold ? -contact.Restitution * vn : 0f;
-
-                // Baumgarte position correction (clamped).
-                point.Bias = MathF.Min(
-                    BaumgarteFactor * invDt * MathF.Max(point.Penetration - LinearSlop, 0f),
-                    MaxCorrectionVelocity);
-
-                // Warm start: re-apply last step's accumulated impulses.
-                Vec2 warmImpulse = normal * point.NormalImpulse + tangent * point.TangentImpulse;
-                ApplyImpulse(contact.BodyA, -warmImpulse, rA);
-                ApplyImpulse(contact.BodyB, warmImpulse, rB);
-
-                contact.Points[i] = point;
-            }
-        }
-
-        // Joint per-step targets + warm start. Joints between two inactive
-        // bodies (e.g. two sleeping dynamics) are skipped; a sleeping body
-        // whose partner is active is woken so the joint can act on it.
-        // Exception: a motor-on joint wakes its dynamic bodies, so enabling
-        // a motor at runtime is never a no-op against a sleeping body.
-        foreach (var joint in _joints)
-        {
-            if (!IsActive(joint.BodyA) && !IsActive(joint.BodyB))
-            {
-                if (!joint.MotorEnabled) continue;
-                if (joint.BodyA.Type == BodyType.Dynamic) joint.BodyA.WakeUp();
-                if (joint.BodyB.Type == BodyType.Dynamic) joint.BodyB.WakeUp();
-            }
-            WakeJointPartner(joint);
-            joint.PrepareBodies(dt);
-        }
-
-        // Sequential impulse iterations.
-        for (int iteration = 0; iteration < VelocityIterations; iteration++)
-        {
-            foreach (var contact in _contacts.Values)
-            {
-                if (!contact.Solve) continue;
-
-                var transformA = contact.BodyA.GetTransform();
-                var transformB = contact.BodyB.GetTransform();
-                Vec2 normal = contact.Normal;
-                Vec2 tangent = new(normal.Y, -normal.X);
-
-                for (int i = 0; i < contact.PointCount; i++)
-                {
-                    var point = contact.Points[i];
-                    Vec2 rA = transformA.ToWorld(point.LocalAnchorA) - contact.BodyA.Position;
-                    Vec2 rB = transformB.ToWorld(point.LocalAnchorB) - contact.BodyB.Position;
-
-                    // --- Normal constraint ---
-                    Vec2 vRel = PointVelocity(contact.BodyB, rB) - PointVelocity(contact.BodyA, rA);
-                    float vn = Vec2.Dot(vRel, normal);
-                    float target = point.RestitutionTarget + point.Bias;
-
-                    float crossAN = Vec2.Cross(rA, normal);
-                    float crossBN = Vec2.Cross(rB, normal);
-                    float kNormal = contact.BodyA.InvMass + contact.BodyB.InvMass
-                        + contact.BodyA.InvInertia * crossAN * crossAN
-                        + contact.BodyB.InvInertia * crossBN * crossBN;
-
-                    float dnPn = 0f;
-                    if (kNormal > 0f)
-                    {
-                        dnPn = (target - vn) / kNormal;
-                        float newPn = MathF.Max(point.NormalImpulse + dnPn, 0f);
-                        dnPn = newPn - point.NormalImpulse;
-                        point.NormalImpulse = newPn;
-
-                        Vec2 impulse = normal * dnPn;
-                        ApplyImpulse(contact.BodyA, -impulse, rA);
-                        ApplyImpulse(contact.BodyB, impulse, rB);
-                    }
-
-                    // --- Friction constraint (Coulomb, clamped by normal impulse) ---
-                    vRel = PointVelocity(contact.BodyB, rB) - PointVelocity(contact.BodyA, rA);
-                    float vt = Vec2.Dot(vRel, tangent);
-
-                    float crossAT = Vec2.Cross(rA, tangent);
-                    float crossBT = Vec2.Cross(rB, tangent);
-                    float kTangent = contact.BodyA.InvMass + contact.BodyB.InvMass
-                        + contact.BodyA.InvInertia * crossAT * crossAT
-                        + contact.BodyB.InvInertia * crossBT * crossBT;
-
-                    if (kTangent > 0f)
-                    {
-                        float dnPt = -vt / kTangent;
-                        float maxPt = contact.Friction * point.NormalImpulse;
-                        float newPt = System.Math.Clamp(point.TangentImpulse + dnPt, -maxPt, maxPt);
-                        dnPt = newPt - point.TangentImpulse;
-                        point.TangentImpulse = newPt;
-
-                        Vec2 impulse = tangent * dnPt;
-                        ApplyImpulse(contact.BodyA, -impulse, rA);
-                        ApplyImpulse(contact.BodyB, impulse, rB);
-                    }
-
-                    contact.Points[i] = point;
-                }
-            }
-
-            foreach (var joint in _joints)
-            {
-                if (!IsActive(joint.BodyA) && !IsActive(joint.BodyB)) continue;
-                joint.SolveVelocityConstraints();
+                Vec2 impulse = normal * point.NormalImpulse + tangent * point.TangentImpulse;
+                ApplyImpulse(contact.BodyA, -impulse, point.RA0);
+                ApplyImpulse(contact.BodyB, impulse, point.RB0);
             }
         }
     }
 
-    private void IntegratePositions(float dt)
+    /// <summary>
+    /// Solve all solved contacts as soft spring-damper constraints: the normal
+    /// target is the clamped position push, replaced by the restitution target
+    /// while one is armed, and the impulse update decays the stored impulse by
+    /// <c>ImpulseScale</c> each sub-step (Erin Catto's TGS soft step). Friction
+    /// stays a second pass, Coulomb-clamped by the current normal impulse.
+    /// With <c>useBias = false</c> this is the relax pass: a hard velocity
+    /// solve (massScale 1, impulseScale 0, no position push) that removes the
+    /// warm-start overshoot left by the biased pass (solver2d semantics).
+    /// Points with an armed restitution target skip the normal solve in the
+    /// relax pass — their target velocity is the solution, not overshoot.
+    /// </summary>
+    private void SolveContactsSoft(bool useBias = true)
+    {
+        foreach (var contact in _contacts.Values)
+        {
+            if (!contact.Solve) continue;
+
+            Vec2 normal = contact.Normal;
+            Vec2 tangent = new(normal.Y, -normal.X);
+            Vec2 posDelta = contact.BodyB.Position - contact.BodyA.Position;
+
+            for (int i = 0; i < contact.PointCount; i++)
+            {
+                var point = contact.Points[i];
+                Vec2 rA = point.RA0;
+                Vec2 rB = point.RB0;
+
+                // --- Normal constraint (soft push, restitution replaces it) ---
+                Vec2 vRel = PointVelocity(contact.BodyB, rB) - PointVelocity(contact.BodyA, rA);
+                float vn = Vec2.Dot(vRel, normal);
+
+                float s = Vec2.Dot(posDelta + (rB - rA), normal) + point.SeparationBase;
+
+                float massScale = contact.MassScale;
+                float impulseScale = contact.ImpulseScale;
+                float bias = 0f; // unused when skipNormal (relax + armed restitution)
+                bool skipNormal = false;
+
+                if (useBias)
+                {
+                    // Raw push target: MassScale is applied ONCE, by the impulse
+                    // update below (solver2d bakes biasCoefficient = ω/a1 raw and
+                    // multiplies by massCoefficient in the solve — pre-scaling here
+                    // would square MassScale and soften the contact twice over).
+                    // Separating points (s > 0) get push = 0: no speculative
+                    // solve (tested and rejected — never settles; see DESIGN.md).
+                    float push =
+                        System.Math.Min(contact.BiasRate * System.Math.Max(-s, 0f),
+                            MaxCorrectionVelocity);
+
+                    // Restitution fold: an active restitution target REPLACES the
+                    // position push instead of adding to it. At first contact a
+                    // fast body is already penetrating by ~v*dt, and stacking the
+                    // push on the bounce target injects extra energy (measured:
+                    // effective e ~ 0.66 for a configured 0.5). The bounce speed
+                    // alone clears the penetration within the step; whatever is
+                    // left over is resolved by the push on following steps, where
+                    // vn > 0 keeps the restitution target at zero.
+                    float target = point.RestitutionTarget > 0f ? point.RestitutionTarget : push;
+                    bias = -target; // push (or restitution target) as a negative bias
+                }
+                else if (point.RestitutionTarget > 0f)
+                {
+                    // Relax skip: the relax pass removes warm-start overshoot
+                    // from RESTING contacts, whose target velocity is zero. A
+                    // point with an armed restitution target is mid-bounce —
+                    // its non-zero target is the solution, not overshoot — so
+                    // a hard vn->0 solve here would erase the bounce the
+                    // biased pass just applied (measured: apex collapse). The
+                    // target disarms itself once the body separates
+                    // (vn >= -threshold in PrepareSoftContacts), so the skip
+                    // is self-limiting. solver2d has no restitution in its
+                    // solver, so it offers no anchor for this case.
+                    // Skip the normal solve below; friction still runs
+                    // (Coulomb-clamped by the biased pass's normal impulse).
+                    skipNormal = true;
+                }
+                else
+                {
+                    // Relax pass: hard velocity solve, no position push, no
+                    // impulse decay (solver2d: massScale = 1, impulseScale = 0).
+                    bias = 0f;
+                    massScale = 1f;
+                    impulseScale = 0f;
+                }
+
+                if (point.NormalMass > 0f && !skipNormal)
+                {
+                    float dnPn = -point.NormalMass * (massScale * vn + massScale * bias)
+                        - impulseScale * point.NormalImpulse;
+                    float newPn = System.Math.Max(point.NormalImpulse + dnPn, 0f);
+                    dnPn = newPn - point.NormalImpulse;
+                    point.NormalImpulse = newPn;
+
+                    Vec2 impulse = normal * dnPn;
+                    ApplyImpulse(contact.BodyA, -impulse, rA);
+                    ApplyImpulse(contact.BodyB, impulse, rB);
+                }
+
+                // --- Friction constraint (Coulomb, clamped by normal impulse) ---
+                vRel = PointVelocity(contact.BodyB, rB) - PointVelocity(contact.BodyA, rA);
+                float vt = Vec2.Dot(vRel, tangent);
+
+                if (point.TangentMass > 0f)
+                {
+                    float dnPt = -point.TangentMass * vt;
+                    float maxPt = contact.Friction * point.NormalImpulse;
+                    float newPt = System.Math.Clamp(point.TangentImpulse + dnPt, -maxPt, maxPt);
+                    dnPt = newPt - point.TangentImpulse;
+                    point.TangentImpulse = newPt;
+
+                    Vec2 impulse = tangent * dnPt;
+                    ApplyImpulse(contact.BodyA, -impulse, rA);
+                    ApplyImpulse(contact.BodyB, impulse, rB);
+                }
+
+                contact.Points[i] = point;
+            }
+        }
+    }
+
+    private void IntegratePositionsSub(float h)
     {
         foreach (var body in _bodies)
         {
             if (body.Type == BodyType.Static || !body.Enabled || body.IsSleeping) continue;
 
-            body.Position += body.LinearVelocity * dt;
-            body.Angle += body.AngularVelocity * dt;
-            body.RefreshWorldAabb();
+            body.Position += body.LinearVelocity * h;
+            body.Angle += body.AngularVelocity * h;
         }
     }
 

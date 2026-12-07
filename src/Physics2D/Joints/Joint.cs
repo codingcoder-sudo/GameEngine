@@ -6,7 +6,9 @@ namespace Physics2D.Joints;
 /// Base class for joints. Joints are solved by the world's sequential-impulse
 /// solver with warm starting, alongside contacts: position error is fed back
 /// through a Baumgarte bias in the velocity constraints (no separate position
-/// pass), and accumulated impulses persist between steps.
+/// pass), and accumulated impulses persist between steps. Since M4e2 the
+/// contacts are TGS-soft and solved per sub-step, while joints keep their hard
+/// Baumgarte bias (joint softness is a follow-up).
 ///
 /// Anchors are given in world coordinates at construction and stored as
 /// body-local offsets, so they follow the bodies as they move.
@@ -49,12 +51,17 @@ public abstract class Joint
     internal virtual bool MotorEnabled => false;
 
     /// <summary>
-    /// Called by the world once per step before iterations: cache per-step
-    /// quantities (anchors, bias terms) and apply warm-start impulses.
+    /// Called by the world once per step before the sub-step loop: caches
+    /// per-step quantities (anchors, bias terms) and applies the warm-start
+    /// impulse once (the accumulated impulse itself is never reset).
     /// </summary>
     internal abstract void PrepareBodies(float dt);
 
-    /// <summary>Solve one velocity-impulse iteration. Called <c>VelocityIterations</c> times per step.</summary>
+    /// <summary>
+    /// Solves one velocity-impulse pass against the state cached by
+    /// <see cref="PrepareBodies"/>. Called by the world once per sub-step
+    /// (M4e2 TGS sub-stepping replaced the old velocity iterations).
+    /// </summary>
     internal abstract void SolveVelocityConstraints();
 
     /// <summary>

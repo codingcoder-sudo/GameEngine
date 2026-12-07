@@ -44,7 +44,8 @@ public class CcdTests
     // Catches: a body whose per-step displacement exceeds the wall thickness
     // ends up on the far side (tunneled) instead of stopped at the near face.
     // Hand-derived: 100 m/s = 1.667 m/step; wall face at x = 9.5; crate half
-    // width 0.5 → correct rest centre is x ≈ 9.0 (≤ LinearSlop inside).
+    // width 0.5 → correct rest centre is x ≈ 9.0 (soft contacts allow
+    // sub-millimeter rest penetration inside the face).
     [Fact]
     public void Fast_crate_does_not_tunnel_through_a_wall()
     {
