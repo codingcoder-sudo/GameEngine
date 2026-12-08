@@ -32,18 +32,31 @@ development of a pixel-art 2D game (genre undecided as of 2026-12-05).
 - MonoGame packages exist in ~/.nuget cache (user has used MonoGame before).
 - GPU: AMD RX 6700 XT (12 GB VRAM), Ryzen 5 5600X, 32 GB RAM.
 - GOTCHA: user locale is `en_IN` (maps to ISO8859-1). GLFW/OpenTK windows crash
-  on Wayland with "Failed to create XKB compose table". Fix per-process:
-  run OpenTK apps with `LC_ALL=en_IN.utf8` (installed). System locale change
-  NOT applied (needs user approval). GLFW picks the Wayland backend when
-  WAYLAND_DISPLAY is set (not XWayland as earlier assumed).
+  on Wayland with "Failed to create XKB compose table". GLFW picks the Wayland
+  backend when WAYLAND_DISPLAY is set (not XWayland as earlier assumed).
+  Per-process workaround (verified): run OpenTK apps with `LC_ALL=en_IN.utf8`
+  or `LANG=en_IN.UTF-8` (both installed; user env sets no LC_CTYPE, so LANG
+  drives it — the other LC_*=en_IN vars are non-ctype categories).
   - Recurred 2026-12-07: user ran bare `dotnet run --project samples/Sandbox`
-    (the README lacked this note — now added). Reproduced with a minimal
-    window-creation probe; verified BOTH fixes: `LC_ALL=en_IN.utf8` AND
-    `LANG=en_IN.UTF-8` (en_IN.UTF-8 already installed; user env sets no
-    LC_CTYPE, so LANG drives it — the other LC_*=en_IN vars are non-ctype
-    categories). Permanent user-level fix proposed: `set -Ux LANG
-    en_IN.UTF-8` (fish universal) — pending user decision; do NOT change
-    shell config without approval.
+    (README lacked this note — now added). Reproduced with a minimal
+    window-creation probe; verified BOTH fixes work.
+  - ROOT CAUSE (verified 2026-12-07): `/etc/locale.conf` sets `LANG=en_IN`
+    plus 9 redundant `LC_*=en_IN` lines; `en_IN.utf8` IS generated. The
+    earlier `set -Ux LANG en_IN.UTF-8` proposal was WRONG for this user:
+    login shell is **zsh** (`/usr/bin/zsh`); fish is barely used (fish
+    history ends Oct 17, `fish_variables` untouched since Oct 15 — the
+    `set -Ux` never ran in fish). In zsh that command does NOT set LANG; the
+    `-x` enables xtrace (the "strange things": `+cmd` spam), LANG unchanged.
+    In bash it errors (`set: -U: invalid option`). Undo xtrace with `set +x`.
+  - RESOLUTION (user-approved 2026-12-07, APPLIED 2026-12-08): fix
+    `/etc/locale.conf` system-wide via
+    `sudo sed -i 's/=en_IN$/=en_IN.UTF-8/' /etc/locale.conf` (flips all 10
+    locale lines to UTF-8). `localectl set-locale LANG=` was rejected because
+    it only sets LANG and leaves the 9 LC_*=en_IN lines. Original saved to
+    `/etc/locale.conf.bak` (still en_IN). Verified: `localectl status` shows
+    LANG=en_IN.UTF-8 and a fresh `LANG=en_IN.UTF-8` env resolves LC_CTYPE to
+    en_IN.UTF-8. NOTE: the running session keeps the old LANG=en_IN until the
+    user logs out/in or reboots; after that plain `dotnet run` works (no prefix).
 
 ## Layout
 
