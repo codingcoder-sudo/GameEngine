@@ -1,7 +1,6 @@
 # Physics Engine — 2D Game Engine Design
 
 Date: 2026-12-05
-Status: Draft for build
 
 ## Intent
 
@@ -235,70 +234,6 @@ xUnit, headless:
 - Tilemap: solid run merging; one-way platforms pass-through from below/side,
   catch from above; character controller walks, stops at walls, steps up.
 
-## Build plan (milestones)
-
-1. **M1 Scaffold:** solution, projects, references, packages, design doc, memory bank.
-2. **M2 Physics core:** math, shapes, bodies, world, broadphase, narrowphase,
-   solver — tests green (TDD).
-3. **M3 Physics extras:** joints, sensors, raycasts, events, tilemap collision,
-   one-way, character controller — tests green.
-4. **M4 Game2D:** loop/window, graphics device, sprite batch, camera, input,
-   textures/atlas/animation, tilemap renderer, debug draw, entities/scenes.
-5. **M5 Sandbox:** demo game running on this machine; verify visuals/behavior.
-6. **M6 Polish:** README (how to build a game on top), memory bank updated,
-   final test run.
-
-### M4 split (approved 2026-12-06)
-
-Smoke-window-first ordering: settle the OpenTK/GLFW risk in the first milestone.
-
-- **M4a — Engine skeleton + smoke window:** `TimeService` (clamp/accumulator/
-  step count, headless-tested), `Game2DEngine` shell (scene stack, `Tick`/
-  `Render` headless-tested; `Run()` = OpenTK window + fixed-update loop),
-  `Scene` base class. Verified live on the user's machine to settle the
-  OpenTK/GLFW/context risk early. Smoke program in Sandbox: drifting clear
-  color proves the loop runs.
-- **M4b — Headless systems (full TDD):** `Camera` (world<->screen, follow,
-  pixel-snap), `InputState` (held/pressed/released, own key enum mapped from
-  OpenTK later), SpriteBatch geometry (vertex building, tint/rotation/scale —
-  no GL), atlas + animation timing, Entity/Scene + components, tilemap
-  culling — all xUnit in `Game2D.Tests`.
-- **M4c — GL layer** (split, all done code-side): **M4c1** pure render math
-  (`RenderMath`, `Texture2D` CPU side); **M4c2** `Texture2D` GL upload
-  (ImageSharp RGBA32 -> `PixelFormat.Rgba`), `GlProgram`, sprite shader,
-  `GlSpriteRenderer` (one Draw = one texture); **M4c3** DebugDraw renderer
-  (pure `DebugDrawGeometry` + GL `DebugDrawRenderer`, single-lines draw);
-  **M4c4** `TilemapRenderer` (pure `TilemapGeometry` + batch-emitting
-  renderer); **M4c5** `GraphicsDevice` (viewport/clear, owns both renderers;
-  created on window `Load`, disposed on `Unload`) + engine wiring:
-  engine-owned `SpriteBatch`, `Render()` = clear -> Begin -> `scene.Draw()`
-  -> End, `FlushSprites(atlas)` submits one texture group and resets the
-  batch. Smoke scene draws atlas + tilemap + crates + debug lines
-  (user-hardware verified 2026-12-06).
-- **M4d — Integration + mouse grab:** input -> scene wiring, mouse-joint
-  grab/fling in the game layer (testable headless against a `World`), ends
-  with a tiny visible scene.
-
-### M4e split — engine hardening (approved 2026-12-06)
-
-Two sub-milestones, each TDD (RED tests first), committed separately.
-User-approved decisions: TOI/bullet-sweep CCD (not speculative contacts,
-not motion clamp); soft solver scoped to contacts only; CCD first.
-
-#### M4e1 — CCD (time-of-impact sweep)
-
-> **Status: implemented & green (2026-12-06).** `World.Ccd.cs` + broadphase
-> `QueryAabb` + `Collision.Collide(Transform)` overload; `CcdTests` 6/6, full
-> suite 434/434. One deviation from the draft below: the t = 0 overlap skip is
-> per-target, not per-body (see step 4).
-
-Problem: a body moving further than the thinnest geometry per step tunnels
-through it, because the pipeline only tests overlap at discrete poses.
-
-Approach: per-step TOI sweep for fast bodies; roll the body back to the
-first-touching pose; the existing narrowphase + solver then handle the
-stop/bounce unchanged. No speculative contacts, no solver semantics change.
-
 World configuration:
 
 - `bool CcdEnabled { get; set; } = true;`
@@ -382,38 +317,6 @@ is genuinely pre-CCD, pin it with `CcdEnabled = false` and document why.
 Housekeeping (last step of M4e1): migrate the valuable scenarios out of the
 scratch `SmokeReproTests.cs` into permanent test files, then delete it.
 
-#### M4e2 — TGS-soft contacts (design; no code until approved)
-
-> Status: implemented (GREEN; full suite 439/439). Scope (approved earlier):
-> contacts only; joints keep their Baumgarte bias (full joint softness is a
-> follow-up). Scope update adopted during implementation: the relax pass was
-> initially excluded but is empirically justified and adopted (see
-> Implementation notes below).
-
-**Problem.** The current solver removes penetration with a Baumgarte velocity
-bias (`0.2·invDt·(Pen − slop)`, capped at 10 m/s) inside one 8-iteration pass
-per step. That injects velocity to fix position error: stacks jitter, removing
-a support "pops" the boxes above, and hard impacts read as harsh. TGS Soft
-Step (Erin Catto) replaces the bias with a compliant implicit spring–damper
-constraint and sub-steps the solver — integrating velocities and positions
-between sub-steps — warm-starting every sub-step. Contact forces become smooth
-and stacks settle without penetration pumping.
-
-**Anchor.** solver2d's `s2Solve_SoftStep` (the canonical minimal TGS Soft
-Step: loop, prepare, soft contact solve, warm start — all re-verified in full
-against source). Cross-checked against Box2D v3 sources; the v3-only extras
-are explicitly *not* in M4e2: speculative contacts (`s > 0` branch — A/B
-tested during implementation and rejected, see Implementation notes), the
-separate post-loop restitution stage, and joint softness. The relax pass was
-also initially excluded but adopted on empirical evidence (see Implementation
-notes). No hard-Baumgarte fallback path either — rollback is `git revert`
-(per-milestone commits), not a second solver.
-
-**Sign-convention mapping.** s2/v3 store separation `s` (negative when
-penetrating); we store `Penetration = −separation` (positive when overlapping),
-normal is A→B, and `vn` is negative when approaching. Their
-`impulse = −normalMass·massScale·(vn + bias) − impulseScale·Pn` with
-`bias = biasRate·s` becomes, in our convention, the target form below.
 
 **Config (`World`).**
 
@@ -659,21 +562,6 @@ above and empirically-driven decisions, all measured:
 - **Result:** full suite 439/439 green (433 existing + 6 SoftContactTests),
   no env-var experiment toggles left in the code.
 
-## Risks / open items (status 2026-12-07)
-
-- ~~OpenTK windowing~~ — **resolved**: GLFW 3.4 via XWayland; window + GL
-  verified live on the user's machine (M4a smoke window, M4c5 full scene,
-  2026-12-06). No fallback needed.
-- ~~Per-tile static body explosion~~ — **mitigated as planned**:
-  `TileMap.BuildBodies` merges horizontal runs of equal type (sandbox scene:
-  52 bodies total).
-- ~~Solver jitter on stacks~~ — **resolved by M4e2**: TGS-soft contacts +
-  relax pass settle the 10-box stack (max |v| ≤ 0.010 with relax; ≈ 3e-05 at
-  step 180 after the wake pre-pass fix, vs 0.214 without relax).
-- ~~ImageSharp version/API drift~~ — **pinned**: 4.1.4 exact in Game2D.csproj.
-- Still open (documented follow-ups): joint softness (TGS for joints), v3-style
-  armed restitution stage (only if bounce feel needs it), and M5's visual
-  re-verification of the Sandbox on the new solver (user smoke run).
 
 ## Left to the builder
 
